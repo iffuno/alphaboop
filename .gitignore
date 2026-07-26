@@ -4,3 +4,7 @@
 work/.platformio-venv/
 work/sony-ble-probe
 work/sony-ble-probe-readonly
+__pycache__/
+*.py[cod]
+*.log
+.env
