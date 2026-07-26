@@ -1,0 +1,6 @@
+.DS_Store
+.pio/
+.platformio/
+work/.platformio-venv/
+work/sony-ble-probe
+work/sony-ble-probe-readonly
