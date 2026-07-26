@@ -13,11 +13,12 @@ constexpr int SINGLE_LEFT = 6;
 constexpr uint8_t MAX_CAMERAS = 4;
 constexpr uint32_t STOP_HOLD_MS = 700;
 constexpr uint32_t BRIGHTNESS_HOLD_MS = 700;
-constexpr uint8_t TFT_BL_CHANNEL = 0;
-constexpr uint32_t TFT_BL_FREQUENCY = 5000;
-constexpr uint8_t TFT_BL_RESOLUTION = 8;
-constexpr uint8_t BRIGHTNESS_LEVELS[] = {255, 128, 5}; // 100%, 50%, ~2%
-constexpr uint8_t BRIGHTNESS_PERCENT[] = {100, 50, 2};
+// The T-Display-S3's backlight driver is not PWM: it changes between its
+// sixteen hardware levels by counting rising edges on GPIO38. This mirrors
+// LilyGO's factory firmware. An ordinary PWM signal occasionally lands on a
+// plausible-but-wrong level, which is not a feature.
+constexpr uint8_t BACKLIGHT_LEVELS[] = {16, 8, 1}; // max, half, hardware minimum
+constexpr const char* BRIGHTNESS_LABELS[] = {"100%", "50%", "MIN"};
 
 const BLEUUID SONY_SERVICE("8000FF00-FF00-FFFF-FFFF-FFFFFFFFFFFF");
 const BLEUUID FF01((uint16_t)0xFF01), FF02((uint16_t)0xFF02);
@@ -85,7 +86,6 @@ bool nextHeld = false, nextLongHandled = false;
 uint32_t nextPressedAt = 0;
 uint8_t brightnessIndex = 0;
 uint32_t brightnessToastUntil = 0;
-bool backlightPwmAttached = false;
 
 struct Key { int pin; bool raw, stable; uint32_t changed; };
 Key enter{ENTER_BUTTON, true, true, 0}, next{NEXT_BUTTON, true, true, 0};
@@ -337,9 +337,16 @@ void redraw() {
     tft.fillRoundRect(49, 283, 72, 19, 4, TFT_DARKGREY);
     tft.setTextColor(TFT_BLACK, TFT_DARKGREY);
     tft.setTextDatum(MC_DATUM);
-    tft.drawString(String("DIM ") + BRIGHTNESS_PERCENT[brightnessIndex] + "%", 85, 293, 2);
+    tft.drawString(String("DIM ") + BRIGHTNESS_LABELS[brightnessIndex], 85, 293, 2);
     tft.setTextDatum(TL_DATUM);
   }
+}
+
+void clearBrightnessToast() {
+  // The toast lives in deliberately empty space above the button labels, so
+  // restoring this small patch is enough.  A full dashboard redraw here makes
+  // the display visibly twitch just because a message has politely left.
+  tft.fillRoundRect(49, 283, 72, 19, 4, TFT_BLACK);
 }
 
 int cameraIndexForNotify(BLERemoteCharacteristic* characteristic) {
@@ -650,29 +657,46 @@ bool pressed(Key& key) {
 }
 
 void applyBrightness() {
-  if (brightnessIndex == 0) {
-    // 255/255 PWM is not a reliable full-brightness state on every S3 board.
-    // Give the backlight a direct HIGH instead. It knows what to do with it.
-    if (backlightPwmAttached) {
-      ledcDetachPin(TFT_BL);
-      backlightPwmAttached = false;
-    }
-    pinMode(TFT_BL, OUTPUT);
-    digitalWrite(TFT_BL, HIGH);
-  } else {
-    if (!backlightPwmAttached) {
-      ledcAttachPin(TFT_BL, TFT_BL_CHANNEL);
-      backlightPwmAttached = true;
-    }
-    ledcWrite(TFT_BL_CHANNEL, BRIGHTNESS_LEVELS[brightnessIndex]);
+  // Exact protocol from LilyGO's factory example.  The driver has 16
+  // discrete levels; a low-high transition selects the next one.  When it is
+  // off, a high pulse wakes it at level 16 before counting down to the target.
+  static uint8_t activeLevel = 0;
+  static bool synchronized = false;
+  constexpr uint8_t kSteps = 16;
+  const uint8_t targetLevel = BACKLIGHT_LEVELS[brightnessIndex];
+
+  pinMode(TFT_BL, OUTPUT);
+  // TFT_eSPI starts the display with GPIO38 high.  Explicitly turn the
+  // backlight off once so our software level matches the chip's real state.
+  if (!synchronized) {
+    digitalWrite(TFT_BL, LOW);
+    delay(3);
+    activeLevel = 0;
+    synchronized = true;
   }
-  Serial.printf("DISPLAY: brightness %u%%\n", BRIGHTNESS_PERCENT[brightnessIndex]);
+  if (activeLevel == 0) {
+    digitalWrite(TFT_BL, HIGH);
+    activeLevel = kSteps;
+    delayMicroseconds(30);
+  }
+
+  const uint8_t from = kSteps - activeLevel;
+  const uint8_t to = kSteps - targetLevel;
+  const uint8_t pulses = (kSteps + to - from) % kSteps;
+  for (uint8_t i = 0; i < pulses; ++i) {
+    digitalWrite(TFT_BL, LOW);
+    digitalWrite(TFT_BL, HIGH);
+  }
+  activeLevel = targetLevel;
+
+  Serial.printf("DISPLAY: brightness %s (hardware level %u/16)\n",
+                BRIGHTNESS_LABELS[brightnessIndex], targetLevel);
   brightnessToastUntil = millis() + 1200;
   dirty = true;
 }
 
 void cycleBrightness() {
-  brightnessIndex = (brightnessIndex + 1) % (sizeof(BRIGHTNESS_LEVELS) / sizeof(BRIGHTNESS_LEVELS[0]));
+  brightnessIndex = (brightnessIndex + 1) % (sizeof(BACKLIGHT_LEVELS) / sizeof(BACKLIGHT_LEVELS[0]));
   applyBrightness();
 }
 
@@ -732,9 +756,8 @@ void setup() {
   pinMode(ENTER_BUTTON, INPUT_PULLUP); pinMode(NEXT_BUTTON, INPUT_PULLUP);
   pinMode(PERIPHERAL_POWER, OUTPUT); digitalWrite(PERIPHERAL_POWER, HIGH);
   tft.init(); tft.setRotation(0);
-  // TFT_eSPI's init writes GPIO38 HIGH. Attach PWM only afterwards, otherwise
-  // the library silently overwrites the selected brightness.
-  ledcSetup(TFT_BL_CHANNEL, TFT_BL_FREQUENCY, TFT_BL_RESOLUTION);
+  // TFT_eSPI's init writes GPIO38 HIGH.  applyBrightness() synchronizes the
+  // pulse-controlled backlight driver immediately afterwards.
   applyBrightness();
   redraw(); dirty = false;
   BLEDevice::init("Alphaboop");
@@ -772,7 +795,7 @@ void loop() {
   }
   if (brightnessToastUntil && millis() >= brightnessToastUntil) {
     brightnessToastUntil = 0;
-    dirty = true;
+    clearBrightnessToast();
   }
 
   // Camera count is deliberately chosen on every boot. It lets the same
