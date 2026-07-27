@@ -26,6 +26,7 @@ const BLEUUID FF01((uint16_t)0xFF01), FF02((uint16_t)0xFF02);
 enum class ControlMode { REC, AF_ON, PHOTO, C1 };
 enum class PhotoStep { IDLE, FULL_DOWN, HALF_UP, FULL_UP };
 enum class UiState { SELECT_CAMERA_COUNT, SELECT_CAMERAS, DASHBOARD };
+enum class ScreenView { NONE, CAMERA_COUNT, CAMERA_LIST, SINGLE_DASHBOARD, MULTI_DASHBOARD };
 
 struct Device {
   String name;
@@ -73,6 +74,7 @@ std::vector<Device> devices;
 Camera cameras[MAX_CAMERAS];
 volatile bool scanInProgress = false;
 bool dirty = true;
+ScreenView renderedView = ScreenView::NONE;
 int selected = 0;
 int connectingSlot = -1; // Pair one new camera at a time. Sony security is a one-conversation professional.
 uint32_t lastScan = 0, lastTimer = 0;
@@ -89,6 +91,8 @@ uint32_t brightnessToastUntil = 0;
 
 struct Key { int pin; bool raw, stable; uint32_t changed; };
 Key enter{ENTER_BUTTON, true, true, 0}, next{NEXT_BUTTON, true, true, 0};
+
+void drawBrightnessToast();
 
 void formatTime(uint32_t totalSeconds, char* output, size_t outputSize) {
   snprintf(output, outputSize, "%02lu:%02lu", totalSeconds / 60, totalSeconds % 60);
@@ -141,6 +145,16 @@ String compactName(const String& name, size_t maxLength = 20) {
   return name.substring(0, maxLength - 1) + "~";
 }
 
+void drawCountOptions() {
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
+  for (uint8_t count = 1; count <= MAX_CAMERAS; ++count) {
+    bool selectedCount = count == targetCameras;
+    tft.setTextColor(selectedCount ? TFT_GREEN : TFT_LIGHTGREY, TFT_BLACK);
+    tft.drawString(String(selectedCount ? "> " : "  ") + count + (count == 1 ? " CAMERA" : " CAMERAS"),
+                   12, 110 + (count - 1) * 34, 4);
+  }
+}
+
 void drawCountSelectionScreen() {
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.drawString("ALPHABOOP", 8, 12, 4);
@@ -148,12 +162,7 @@ void drawCountSelectionScreen() {
   tft.drawString("by @iffun", 8, 42, 2);
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
   tft.drawString("CAM COUNT", 8, 73, 2);
-  for (uint8_t count = 1; count <= MAX_CAMERAS; ++count) {
-    bool selectedCount = count == targetCameras;
-    tft.setTextColor(selectedCount ? TFT_GREEN : TFT_LIGHTGREY, TFT_BLACK);
-    tft.drawString(String(selectedCount ? "> " : "  ") + count + (count == 1 ? " CAMERA" : " CAMERAS"),
-                   12, 110 + (count - 1) * 34, 4);
-  }
+  drawCountOptions();
   tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
   tft.drawString("RESTART TO CHANGE", 8, 256, 2);
   tft.setTextColor(TFT_ORANGE, TFT_BLACK);
@@ -165,9 +174,7 @@ void drawCountSelectionScreen() {
   tft.setTextDatum(TL_DATUM);
 }
 
-void drawSelectionScreen() {
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.drawString(String("ALPHABOOP ") + configuredCameraCount() + "/" + targetCameras, 4, 5, 2);
+void drawSelectionBody() {
   // Slot information is compact, leaving enough height for four discovered
   // camera names below it.
   for (uint8_t i = 0; i < targetCameras; ++i) {
@@ -192,6 +199,12 @@ void drawSelectionScreen() {
   }
   tft.setTextColor(TFT_ORANGE, TFT_BLACK);
   tft.drawString(compactName(status, 25), 4, 245, 2);
+}
+
+void drawSelectionScreen() {
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.drawString(String("ALPHABOOP ") + configuredCameraCount() + "/" + targetCameras, 4, 5, 2);
+  drawSelectionBody();
   tft.setTextColor(TFT_ORANGE, TFT_BLACK);
   tft.setTextDatum(BL_DATUM);
   tft.drawString("SELECT", 5, 313, 2);
@@ -265,23 +278,24 @@ void drawSingleSummary(const Camera& camera) {
   tft.drawString(focus, SINGLE_LEFT, 195, 2);
 }
 
-void drawSingleDashboard() {
-  const Camera& camera = cameras[0];
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.drawString("ALPHABOOP", 8, 8, 2);
-  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  tft.drawString(compactName(camera.name, 20), 8, 30, 2);
-  if (camera.recording) {
-    tft.setTextDatum(ML_DATUM);
-    tft.fillCircle(14, 68, 9, TFT_RED);
-    tft.setTextColor(TFT_RED, TFT_BLACK);
-    tft.drawString("REC", 30, 68, 4);
-    tft.setTextDatum(TL_DATUM);
-  }
-  drawSingleTimer(camera);
-  drawSingleSummary(camera);
+void drawSingleRecordState(const Camera& camera) {
+  tft.fillRect(0, 55, 170, 34, TFT_BLACK);
+  if (!camera.recording) return;
+  tft.setTextDatum(ML_DATUM);
+  tft.fillCircle(14, 68, 9, TFT_RED);
+  tft.setTextColor(TFT_RED, TFT_BLACK);
+  tft.drawString("REC", 30, 68, 4);
+  tft.setTextDatum(TL_DATUM);
+}
+
+void drawSingleControls() {
+  tft.fillRect(0, 230, 170, 33, TFT_BLACK);
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
   tft.drawString(String("MODE: ") + controlModeName(), SINGLE_LEFT, 240, 2);
+}
+
+void drawDashboardFooter() {
+  tft.fillRect(0, 300, 170, 20, TFT_BLACK);
   tft.setTextColor(TFT_ORANGE, TFT_BLACK);
   tft.setTextDatum(BL_DATUM);
   tft.drawString(leftButtonLabel(), 5, 313, 2);
@@ -289,6 +303,19 @@ void drawSingleDashboard() {
   tft.setTextDatum(BR_DATUM);
   tft.drawString("MODE", 165, 313, 2);
   tft.setTextDatum(TL_DATUM);
+}
+
+void drawSingleDashboard() {
+  const Camera& camera = cameras[0];
+  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  tft.drawString("ALPHABOOP", 8, 8, 2);
+  tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+  tft.drawString(compactName(camera.name, 20), 8, 30, 2);
+  drawSingleRecordState(camera);
+  drawSingleTimer(camera);
+  drawSingleSummary(camera);
+  drawSingleControls();
+  drawDashboardFooter();
 }
 
 void drawMultiDashboard() {
@@ -300,13 +327,7 @@ void drawMultiDashboard() {
   for (uint8_t i = 0; i < targetCameras; ++i) drawCameraRow(i);
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
   tft.drawString(String("MODE: ") + controlModeName() + "  ALL LINKED", 8, 265, 2);
-  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
-  tft.setTextDatum(BL_DATUM);
-  tft.drawString(leftButtonLabel(), 5, 313, 2);
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setTextDatum(BR_DATUM);
-  tft.drawString("MODE", 165, 313, 2);
-  tft.setTextDatum(TL_DATUM);
+  drawDashboardFooter();
 }
 
 void refreshRecordingDisplay() {
@@ -328,20 +349,63 @@ void refreshRecordingDisplay() {
   }
 }
 
+ScreenView currentScreenView() {
+  if (uiState == UiState::SELECT_CAMERA_COUNT) return ScreenView::CAMERA_COUNT;
+  if (!allCamerasLinked()) return ScreenView::CAMERA_LIST;
+  return targetCameras == 1 ? ScreenView::SINGLE_DASHBOARD : ScreenView::MULTI_DASHBOARD;
+}
+
+void drawBrightnessToast() {
+  if (brightnessToastUntil <= millis()) return;
+  tft.fillRoundRect(49, 283, 72, 19, 4, TFT_DARKGREY);
+  tft.setTextColor(TFT_BLACK, TFT_DARKGREY);
+  tft.setTextDatum(MC_DATUM);
+  tft.drawString(String("DIM ") + BRIGHTNESS_LABELS[brightnessIndex], 85, 293, 2);
+  tft.setTextDatum(TL_DATUM);
+}
+
 void redraw() {
   tft.fillScreen(TFT_BLACK);
   tft.setTextDatum(TL_DATUM);
-  if (uiState == UiState::SELECT_CAMERA_COUNT) drawCountSelectionScreen();
-  else if (allCamerasLinked() && targetCameras == 1) drawSingleDashboard();
-  else if (allCamerasLinked()) drawMultiDashboard();
-  else drawSelectionScreen();
-  if (brightnessToastUntil > millis()) {
-    tft.fillRoundRect(49, 283, 72, 19, 4, TFT_DARKGREY);
-    tft.setTextColor(TFT_BLACK, TFT_DARKGREY);
-    tft.setTextDatum(MC_DATUM);
-    tft.drawString(String("DIM ") + BRIGHTNESS_LABELS[brightnessIndex], 85, 293, 2);
-    tft.setTextDatum(TL_DATUM);
+  renderedView = currentScreenView();
+  if (renderedView == ScreenView::CAMERA_COUNT) drawCountSelectionScreen();
+  else if (renderedView == ScreenView::CAMERA_LIST) drawSelectionScreen();
+  else if (renderedView == ScreenView::SINGLE_DASHBOARD) drawSingleDashboard();
+  else if (renderedView == ScreenView::MULTI_DASHBOARD) drawMultiDashboard();
+  drawBrightnessToast();
+}
+
+void refreshCurrentScreen() {
+  // Full redraws are reserved for a genuine screen change. Everything else
+  // gets a small, deliberate patch. The display has enough drama already.
+  const ScreenView view = currentScreenView();
+  if (view != renderedView) {
+    redraw();
+    return;
   }
+
+  if (view == ScreenView::CAMERA_COUNT) {
+    tft.fillRect(0, 104, 170, 140, TFT_BLACK);
+    drawCountOptions();
+  } else if (view == ScreenView::CAMERA_LIST) {
+    tft.fillRect(0, 20, 170, 250, TFT_BLACK);
+    drawSelectionBody();
+  } else if (view == ScreenView::SINGLE_DASHBOARD) {
+    const Camera& camera = cameras[0];
+    drawSingleRecordState(camera);
+    drawSingleTimer(camera);
+    drawSingleSummary(camera);
+    drawSingleControls();
+    drawDashboardFooter();
+  } else if (view == ScreenView::MULTI_DASHBOARD) {
+    tft.fillRect(0, 28, 170, 228, TFT_BLACK);
+    for (uint8_t i = 0; i < targetCameras; ++i) drawCameraRow(i);
+    tft.fillRect(0, 260, 170, 24, TFT_BLACK);
+    tft.setTextColor(TFT_CYAN, TFT_BLACK);
+    tft.drawString(String("MODE: ") + controlModeName() + "  ALL LINKED", 8, 265, 2);
+    drawDashboardFooter();
+  }
+  drawBrightnessToast();
 }
 
 void clearBrightnessToast() {
@@ -694,7 +758,7 @@ void applyBrightness() {
   Serial.printf("DISPLAY: brightness %s (hardware level %u/16)\n",
                 BRIGHTNESS_LABELS[brightnessIndex], targetLevel);
   brightnessToastUntil = millis() + 1200;
-  dirty = true;
+  drawBrightnessToast();
 }
 
 void cycleBrightness() {
@@ -813,7 +877,7 @@ void loop() {
       status = String("SELECT CAMERA 1/") + targetCameras;
       dirty = true;
     }
-    if (dirty) { redraw(); dirty = false; }
+    if (dirty) { refreshCurrentScreen(); dirty = false; }
     delay(5);
     return;
   }
@@ -851,6 +915,6 @@ void loop() {
     lastTimer = millis();
     refreshRecordingDisplay();
   }
-  if (dirty) { redraw(); dirty = false; }
+  if (dirty) { refreshCurrentScreen(); dirty = false; }
   delay(5);
 }
