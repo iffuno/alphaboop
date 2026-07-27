@@ -144,16 +144,18 @@ String compactName(const String& name, size_t maxLength = 20) {
 void drawCountSelectionScreen() {
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
   tft.drawString("ALPHABOOP", 8, 12, 4);
+  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+  tft.drawString("by @iffun", 8, 42, 2);
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
-  tft.drawString("HOW MANY CAMERAS?", 8, 55, 2);
+  tft.drawString("CAM COUNT", 8, 65, 4);
   for (uint8_t count = 1; count <= MAX_CAMERAS; ++count) {
     bool selectedCount = count == targetCameras;
     tft.setTextColor(selectedCount ? TFT_GREEN : TFT_LIGHTGREY, TFT_BLACK);
     tft.drawString(String(selectedCount ? "> " : "  ") + count + (count == 1 ? " CAMERA" : " CAMERAS"),
-                   12, 83 + (count - 1) * 34, 4);
+                   12, 104 + (count - 1) * 34, 4);
   }
   tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  tft.drawString("Choose now; change after restart", 8, 235, 2);
+  tft.drawString("RESTART TO CHANGE", 8, 246, 2);
   tft.setTextColor(TFT_ORANGE, TFT_BLACK);
   tft.setTextDatum(BL_DATUM);
   tft.drawString("SELECT", 5, 313, 2);

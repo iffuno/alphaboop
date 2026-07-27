@@ -18,10 +18,16 @@ Alphaboop runs on a [LILYGO T-Display-S3](https://www.lilygo.cc/products/t-displ
 - Shows a red `REC` state and a local take timer while recording.
 - Provides a two-button interface:
   - **left**: start REC with a short press; stop with a hold; trigger AF-ON, photo, or C1 in their respective modes;
-  - **right**: short press selects the next item/mode; hold cycles display brightness `100% → 50% → 2%`.
+  - **right**: short press selects the next item/mode; hold cycles display brightness `100% → 50% → MIN`.
 - Shows a large single-camera dashboard or dedicated layouts for two, three, and four cameras.
 
 The camera remains the authority. It has earned this privilege.
+
+## Next on the bench
+
+- **Active-camera selector:** keep every linked camera visible, but mark which
+  slots receive REC, AF-ON, photo, and C1 commands. “All linked” remains the
+  quick default. Sometimes one camera deserves a quiet moment.
 
 ## Hardware
 
