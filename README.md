@@ -28,6 +28,9 @@ The camera remains the authority. It has earned this privilege.
 - **Active-camera selector:** keep every linked camera visible, but mark which
   slots receive REC, AF-ON, photo, and C1 commands. “All linked” remains the
   quick default. Sometimes one camera deserves a quiet moment.
+- **Battery sleep/wake:** a deliberate long hold will turn off the display and
+  put the ESP32-S3 into deep sleep; a user button will wake it. The physical
+  Reset button remains a reset button. It has one job and no imagination.
 
 ## Hardware
 
