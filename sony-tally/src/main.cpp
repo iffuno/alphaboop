@@ -142,7 +142,7 @@ String compactName(const String& name, size_t maxLength = 20) {
 }
 
 void drawCountSelectionScreen() {
-  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
+  tft.setTextColor(TFT_WHITE, TFT_BLACK);
   tft.drawString("ALPHABOOP", 8, 12, 4);
   tft.setTextColor(TFT_ORANGE, TFT_BLACK);
   tft.drawString("by @iffun", 8, 42, 2);
