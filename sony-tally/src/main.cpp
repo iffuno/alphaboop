@@ -2,7 +2,9 @@
 #include <BLEDevice.h>
 #include <Preferences.h>
 #include <TFT_eSPI.h>
+#include <driver/rtc_io.h>
 #include <esp_log.h>
+#include <esp_sleep.h>
 #include <string>
 #include <vector>
 
@@ -12,7 +14,10 @@ constexpr int PERIPHERAL_POWER = 15; // required to power LCD/peripherals from b
 constexpr int SINGLE_LEFT = 6;
 constexpr uint8_t MAX_CAMERAS = 4;
 constexpr uint32_t STOP_HOLD_MS = 700;
-constexpr uint32_t BRIGHTNESS_HOLD_MS = 700;
+constexpr uint32_t BRIGHTNESS_HOLD_MS = 500;
+constexpr uint32_t POWER_COUNTDOWN_START_MS = 1500;
+constexpr uint32_t POWER_OFF_HOLD_MS = 3500;
+constexpr uint32_t WAKE_CONFIRM_HOLD_MS = 2000;
 // The T-Display-S3's backlight driver is not PWM: it changes between its
 // sixteen hardware levels by counting rising edges on GPIO38. This mirrors
 // LilyGO's factory firmware. An ordinary PWM signal occasionally lands on a
@@ -86,6 +91,10 @@ bool enterHeld = false, enterLongHandled = false;
 uint32_t enterPressedAt = 0;
 bool nextHeld = false, nextLongHandled = false;
 uint32_t nextPressedAt = 0;
+bool powerOffCountdownActive = false;
+uint8_t powerOffSecondsShown = 0;
+bool inputsArmed = false;
+uint32_t inputsReleasedAt = 0;
 uint8_t brightnessIndex = 0;
 uint32_t brightnessToastUntil = 0;
 
@@ -415,6 +424,78 @@ void clearBrightnessToast() {
   tft.fillRoundRect(49, 283, 72, 19, 4, TFT_BLACK);
 }
 
+void drawPowerOffCountdown(uint8_t seconds) {
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  tft.setTextDatum(MC_DATUM);
+  tft.drawString("POWER OFF", 85, 85, 4);
+  tft.drawString(String(seconds), 85, 180, 8);
+  tft.setTextDatum(TL_DATUM);
+}
+
+void restoreAfterPowerCountdown() {
+  // The countdown intentionally owns the whole screen, so restore the actual
+  // view in one pass when its hold is cancelled.
+  redraw();
+  dirty = false;
+}
+
+void drawBootAnimation() {
+  // A short, deliberately restrained hello. The device has work to do.
+  tft.setTextDatum(MC_DATUM);
+  for (uint8_t frame = 0; frame < 4; ++frame) {
+    tft.fillScreen(TFT_BLACK);
+    tft.setTextColor(frame == 3 ? TFT_GREEN : TFT_DARKGREY, TFT_BLACK);
+    tft.drawString("ALPHABOOP", 85, 150 - frame * 13, 4);
+    delay(110);
+  }
+  tft.setTextDatum(TL_DATUM);
+}
+
+bool playWakeHoldAnimation() {
+  // The two-second hold is visible work, not an invisible toll booth. Letters
+  // arrive one by one while LEFT remains pressed; releasing it returns to
+  // sleep without starting Bluetooth or the dashboard.
+  constexpr const char* title = "ALPHABOOP";
+  constexpr uint8_t titleLength = 9;
+  const uint32_t startedAt = millis();
+  uint8_t lettersDrawn = 0;
+  tft.fillScreen(TFT_BLACK);
+  tft.setTextColor(TFT_GREEN, TFT_BLACK);
+  tft.setTextDatum(TL_DATUM);
+
+  while (millis() - startedAt < WAKE_CONFIRM_HOLD_MS) {
+    if (digitalRead(ENTER_BUTTON) != LOW) return false;
+    uint8_t wanted = 1 + ((millis() - startedAt) * titleLength) / 1650;
+    if (wanted > titleLength) wanted = titleLength;
+    if (wanted != lettersDrawn) {
+      lettersDrawn = wanted;
+      tft.drawString(String(title).substring(0, lettersDrawn), 8, 130, 4);
+    }
+    delay(5);
+  }
+  return digitalRead(ENTER_BUTTON) == LOW;
+}
+
+[[noreturn]] void enterDeepSleep() {
+  Serial.println("POWER: entering deep sleep; wake with LEFT button");
+  tft.fillScreen(TFT_BLACK);  // This flash is intentional: the device is off.
+  pinMode(TFT_BL, OUTPUT);
+  digitalWrite(TFT_BL, LOW);
+  digitalWrite(PERIPHERAL_POWER, LOW);
+  delay(30);
+  // INPUT_PULLUP belongs to the digital GPIO peripheral and does not remain
+  // reliable in deep sleep. GPIO0 then floats and politely wakes us over and
+  // over. Keep its RTC pull-up enabled instead; LEFT is active-low.
+  rtc_gpio_init(static_cast<gpio_num_t>(ENTER_BUTTON));
+  rtc_gpio_set_direction(static_cast<gpio_num_t>(ENTER_BUTTON), RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_en(static_cast<gpio_num_t>(ENTER_BUTTON));
+  rtc_gpio_pulldown_dis(static_cast<gpio_num_t>(ENTER_BUTTON));
+  esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(ENTER_BUTTON), 0);
+  esp_deep_sleep_start();
+  while (true) delay(1000);
+}
+
 int cameraIndexForNotify(BLERemoteCharacteristic* characteristic) {
   for (uint8_t i = 0; i < targetCameras; ++i) if (cameras[i].notify == characteristic) return i;
   return -1;
@@ -722,7 +803,7 @@ bool pressed(Key& key) {
   return false;
 }
 
-void applyBrightness() {
+void applyBrightness(bool showToast = true) {
   // Exact protocol from LilyGO's factory example.  The driver has 16
   // discrete levels; a low-high transition selects the next one.  When it is
   // off, a high pulse wakes it at level 16 before counting down to the target.
@@ -757,8 +838,10 @@ void applyBrightness() {
 
   Serial.printf("DISPLAY: brightness %s (hardware level %u/16)\n",
                 BRIGHTNESS_LABELS[brightnessIndex], targetLevel);
-  brightnessToastUntil = millis() + 1200;
-  drawBrightnessToast();
+  if (showToast) {
+    brightnessToastUntil = millis() + 1200;
+    if (!powerOffCountdownActive) drawBrightnessToast();
+  }
 }
 
 void cycleBrightness() {
@@ -809,6 +892,8 @@ void setup() {
   Serial.setDebugOutput(true);
   esp_log_level_set("*", ESP_LOG_DEBUG);
   Serial.println("\n=== ALPHABOOP MULTI-CAMERA BOOT (SELECT 1-4) ===");
+  const bool wokeFromLeftButton = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
+  if (wokeFromLeftButton) Serial.println("POWER: left-button wake detected; waiting two seconds before display power");
   // Keep the original namespace so existing camera pairings survive the rename.
   preferences.begin("sony-tally", false);
   // Migrate the first successful single-camera build to C1 automatically.
@@ -819,12 +904,24 @@ void setup() {
     cameras[i].desired = !cameras[i].address.isEmpty();
     if (cameras[i].desired) Serial.printf("BOND: C%d restored %s\n", i + 1, cameras[i].address.c_str());
   }
+  // GPIO0 wakes us through the RTC domain. Return it to regular GPIO before
+  // the ordinary button debouncer takes over after waking.
+  rtc_gpio_deinit(static_cast<gpio_num_t>(ENTER_BUTTON));
   pinMode(ENTER_BUTTON, INPUT_PULLUP); pinMode(NEXT_BUTTON, INPUT_PULLUP);
-  pinMode(PERIPHERAL_POWER, OUTPUT); digitalWrite(PERIPHERAL_POWER, HIGH);
+  pinMode(PERIPHERAL_POWER, OUTPUT);
+  digitalWrite(PERIPHERAL_POWER, HIGH);
   tft.init(); tft.setRotation(0);
   // TFT_eSPI's init writes GPIO38 HIGH.  applyBrightness() synchronizes the
-  // pulse-controlled backlight driver immediately afterwards.
-  applyBrightness();
+  // pulse-controlled backlight driver immediately afterwards. Startup is not
+  // a brightness gesture, so it gets no DIM toast.
+  applyBrightness(false);
+  if (wokeFromLeftButton) {
+    if (!playWakeHoldAnimation()) {
+      Serial.println("POWER: wake cancelled before two seconds");
+      enterDeepSleep();
+    }
+    Serial.println("POWER: wake confirmed");
+  } else drawBootAnimation();
   redraw(); dirty = false;
   BLEDevice::init("Alphaboop");
   BLEDevice::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT);
@@ -844,20 +941,61 @@ void loop() {
   bool enterPressed = pressed(enter);
   bool nextShortReleased = false;
 
-  // RIGHT has two clear gestures: short tap = NEXT/MODE, hold = dim screen.
-  // Dispatch a short tap on release so the hold can never also change a mode.
+  // The wake button is held low when deep sleep ends. Wait for both buttons
+  // to be released before accepting input, otherwise waking could also fire
+  // REC. That would be a surprisingly literal power-on self-test.
+  if (!inputsArmed) {
+    if (digitalRead(ENTER_BUTTON) == HIGH && digitalRead(NEXT_BUTTON) == HIGH) {
+      if (!inputsReleasedAt) inputsReleasedAt = millis();
+      if (millis() - inputsReleasedAt >= 40) inputsArmed = true;
+    } else {
+      inputsReleasedAt = 0;
+    }
+    delay(5);
+    return;
+  }
+
+  // RIGHT: tap = NEXT/MODE; 0.7 s = dim; keep holding for the three-second
+  // full-screen power countdown. A short action only fires on
+  // release, so a hold cannot also change the current mode.
   if (nextPressed) {
     nextHeld = true;
     nextLongHandled = false;
+    powerOffCountdownActive = false;
+    powerOffSecondsShown = 0;
     nextPressedAt = millis();
   }
   if (nextHeld && !next.stable && !nextLongHandled && millis() - nextPressedAt >= BRIGHTNESS_HOLD_MS) {
     cycleBrightness();
     nextLongHandled = true;
   }
+  if (nextHeld && !next.stable && millis() - nextPressedAt >= POWER_COUNTDOWN_START_MS) {
+    const uint32_t heldFor = millis() - nextPressedAt;
+    if (heldFor >= POWER_OFF_HOLD_MS) enterDeepSleep();
+    const uint8_t seconds = 2 - ((heldFor - POWER_COUNTDOWN_START_MS) / 1000);
+    if (!powerOffCountdownActive) {
+      powerOffCountdownActive = true;
+      brightnessToastUntil = 0;
+      clearBrightnessToast();
+    }
+    if (seconds != powerOffSecondsShown) {
+      powerOffSecondsShown = seconds;
+      drawPowerOffCountdown(seconds);
+    }
+  }
   if (nextHeld && next.stable) {
     if (!nextLongHandled) nextShortReleased = true;
+    if (powerOffCountdownActive) restoreAfterPowerCountdown();
+    powerOffCountdownActive = false;
+    powerOffSecondsShown = 0;
     nextHeld = false;
+  }
+  if (powerOffCountdownActive) {
+    // Do not let REC-timer refreshes draw over the intentional power screen.
+    // The BLE callback continues to receive the truth in the background.
+    processCameraTimers();
+    delay(5);
+    return;
   }
   if (brightnessToastUntil && millis() >= brightnessToastUntil) {
     brightnessToastUntil = 0;
