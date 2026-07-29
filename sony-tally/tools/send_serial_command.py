@@ -6,7 +6,10 @@ import serial
 import time
 
 parser = argparse.ArgumentParser()
-parser.add_argument("command", choices=["REC", "AF", "PHOTO", "C1", "MODE", "STATUS"])
+parser.add_argument(
+    "command",
+    choices=["START", "STOP", "REC", "NEXT", "TOGGLE", "AF", "PHOTO", "C1", "STATUS"],
+)
 parser.add_argument("--port", default="/dev/cu.usbmodem2101")
 args = parser.parse_args()
 

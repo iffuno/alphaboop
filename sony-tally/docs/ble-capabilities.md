@@ -32,6 +32,26 @@ recording state changes, not merely an acknowledgement that a button command
 was sent.  The tally firmware must always use this notification as its source
 of truth.
 
+### Initial-state limitation
+
+`FF02` is normally advertised as `Notify`, not `Read`. Public implementations
+subscribe to it; they do not expose a safe “tell me the current REC state”
+command on `FF01`. Alphaboop checks the characteristic properties at runtime
+and performs an initial/periodic read only if that particular camera explicitly
+allows it.
+
+If no snapshot notification arrives after subscribing, the initial REC state
+is unknown. This matters when the remote joins a camera that was already
+recording:
+
+- the UI must show an unknown state until a `02 D5` packet arrives;
+- a timer started after joining an existing recording is marked approximate;
+- the real elapsed take duration and camera timecode cannot be reconstructed
+  from the FF remote service.
+
+The local timer is useful tally information. It is not camera timecode wearing
+a small hat.
+
 What this service does **not** expose in public research or our tests:
 
 - current AF/MF mode;

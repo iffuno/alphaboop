@@ -8,16 +8,20 @@
 #include <string>
 #include <vector>
 
-constexpr int ENTER_BUTTON = 0;   // physical left
-constexpr int NEXT_BUTTON = 14;   // physical right
+constexpr int SELECT_BUTTON = 0;  // physical left: next/mode, hold for dim/power
+constexpr int ACTION_BUTTON = 14; // physical right: select/run, hold to stop REC
 constexpr int PERIPHERAL_POWER = 15; // required to power LCD/peripherals from battery
 constexpr int SINGLE_LEFT = 6;
 constexpr uint8_t MAX_CAMERAS = 4;
 constexpr uint32_t STOP_HOLD_MS = 700;
-constexpr uint32_t BRIGHTNESS_HOLD_MS = 500;
-constexpr uint32_t POWER_COUNTDOWN_START_MS = 1500;
-constexpr uint32_t POWER_OFF_HOLD_MS = 3500;
-constexpr uint32_t WAKE_CONFIRM_HOLD_MS = 2000;
+constexpr uint32_t TARGET_TOGGLE_HOLD_MS = 650;
+constexpr uint32_t BRIGHTNESS_HOLD_MS = 1200;
+constexpr uint32_t POWER_COUNTDOWN_START_MS = 2000;
+constexpr uint32_t POWER_OFF_HOLD_MS = 4000;
+constexpr uint32_t STARTUP_ANIMATION_MS = 700;
+constexpr uint32_t RECONNECT_COOLDOWN_MS = 5000;
+constexpr uint32_t STATUS_READ_INTERVAL_MS = 5000;
+constexpr uint32_t CONNECT_TIMEOUT_MS = 15000;
 // The T-Display-S3's backlight driver is not PWM: it changes between its
 // sixteen hardware levels by counting rising edges on GPIO38. This mirrors
 // LilyGO's factory firmware. An ordinary PWM signal occasionally lands on a
@@ -28,7 +32,6 @@ constexpr const char* BRIGHTNESS_LABELS[] = {"100%", "50%", "MIN"};
 const BLEUUID SONY_SERVICE("8000FF00-FF00-FFFF-FFFF-FFFFFFFFFFFF");
 const BLEUUID FF01((uint16_t)0xFF01), FF02((uint16_t)0xFF02);
 
-enum class ControlMode { REC, AF_ON, PHOTO, C1 };
 enum class PhotoStep { IDLE, FULL_DOWN, HALF_UP, FULL_UP };
 enum class UiState { SELECT_CAMERA_COUNT, SELECT_CAMERAS, DASHBOARD };
 enum class ScreenView { NONE, CAMERA_COUNT, CAMERA_LIST, SINGLE_DASHBOARD, MULTI_DASHBOARD };
@@ -38,8 +41,9 @@ struct Device {
   String address;
   bool sony;
   bool pairingReady;
+  uint32_t lastSeen;
   Device(const String& deviceName, const String& deviceAddress, bool isSony, bool isPairingReady)
-      : name(deviceName), address(deviceAddress), sony(isSony), pairingReady(isPairingReady) {}
+      : name(deviceName), address(deviceAddress), sony(isSony), pairingReady(isPairingReady), lastSeen(millis()) {}
 };
 
 // Everything that can differ between C1, C2, C3 and C4 lives here. The user
@@ -51,6 +55,7 @@ struct Camera {
   BLERemoteCharacteristic* command = nullptr;
   BLERemoteCharacteristic* notify = nullptr;
   bool desired = false;
+  bool armed = true;
   bool transportConnected = false;
   bool securityComplete = false;
   bool securityOK = false;
@@ -58,6 +63,9 @@ struct Camera {
   bool ready = false;
   bool pairingFailed = false;
   bool recording = false;
+  bool recordingKnown = false;
+  bool recTimerApproximate = false;
+  bool notifyReadable = false;
   bool focusKnown = false;
   bool focusLocked = false;
   bool shutterActive = false;
@@ -65,6 +73,9 @@ struct Camera {
   uint32_t takeCount = 0;
   uint32_t lastTakeSeconds = 0;
   uint32_t sessionSeconds = 0;
+  uint32_t lastReconnectAttempt = 0;
+  uint32_t lastStatusRead = 0;
+  uint32_t lastRecordCommandAt = 0;
   bool buttonReleasePending = false;
   uint8_t pendingReleaseCode = 0;
   String pendingReleaseLabel;
@@ -82,24 +93,26 @@ bool dirty = true;
 ScreenView renderedView = ScreenView::NONE;
 int selected = 0;
 int connectingSlot = -1; // Pair one new camera at a time. Sony security is a one-conversation professional.
+uint32_t connectingStartedAt = 0;
 uint32_t lastScan = 0, lastTimer = 0;
 String status = "SCANNING...";
-ControlMode controlMode = ControlMode::REC;
 UiState uiState = UiState::SELECT_CAMERA_COUNT;
 uint8_t targetCameras = 1;
-bool enterHeld = false, enterLongHandled = false;
-uint32_t enterPressedAt = 0;
-bool nextHeld = false, nextLongHandled = false;
-uint32_t nextPressedAt = 0;
+int8_t dashboardTarget = -1; // -1 means ALL, otherwise C1..C4.
+bool actionHeld = false, actionLongHandled = false;
+uint32_t actionPressedAt = 0;
+bool selectHeld = false, selectLongHandled = false;
+uint32_t selectPressedAt = 0;
 bool powerOffCountdownActive = false;
 uint8_t powerOffSecondsShown = 0;
 bool inputsArmed = false;
 uint32_t inputsReleasedAt = 0;
 uint8_t brightnessIndex = 0;
 uint32_t brightnessToastUntil = 0;
+uint8_t statusReadCursor = 0;
 
 struct Key { int pin; bool raw, stable; uint32_t changed; };
-Key enter{ENTER_BUTTON, true, true, 0}, next{NEXT_BUTTON, true, true, 0};
+Key selectKey{SELECT_BUTTON, true, true, 0}, actionKey{ACTION_BUTTON, true, true, 0};
 
 void drawBrightnessToast();
 
@@ -124,24 +137,61 @@ bool allCamerasLinked() {
 }
 
 bool anyRecording() {
-  for (uint8_t i = 0; i < targetCameras; ++i) if (cameras[i].ready && cameras[i].recording) return true;
+  for (uint8_t i = 0; i < targetCameras; ++i) {
+    if (cameras[i].ready && cameras[i].recordingKnown && cameras[i].recording) return true;
+  }
   return false;
 }
 
-const char* controlModeName() {
-  switch (controlMode) {
-    case ControlMode::REC: return "REC";
-    case ControlMode::AF_ON: return "AF-ON";
-    case ControlMode::PHOTO: return "PHOTO";
-    case ControlMode::C1: return "C1";
+bool anyArmedRecording() {
+  for (uint8_t i = 0; i < targetCameras; ++i) {
+    if (cameras[i].armed && cameras[i].ready && cameras[i].recordingKnown && cameras[i].recording) return true;
   }
-  return "?";
+  return false;
 }
 
-const char* leftButtonLabel() {
-  if (controlMode == ControlMode::REC) return anyRecording() ? "HOLD STOP" : targetCameras == 1 ? "REC" : "REC ALL";
-  if (controlMode == ControlMode::C1) return "C1";
-  return controlModeName();
+uint8_t armedCameraCount() {
+  uint8_t result = 0;
+  for (uint8_t i = 0; i < targetCameras; ++i) if (cameras[i].armed) ++result;
+  return result;
+}
+
+const char* actionButtonLabel() {
+  if (!armedCameraCount()) return "NO TARGETS";
+  return anyArmedRecording() ? "HOLD STOP" : targetCameras == 1 ? "REC" : "REC ARMED";
+}
+
+String dashboardTargetName() {
+  return dashboardTarget < 0 ? "ALL" : String("C") + (dashboardTarget + 1);
+}
+
+void cycleDashboardTarget() {
+  if (targetCameras <= 1) {
+    dashboardTarget = 0;
+  } else if (dashboardTarget < 0) {
+    dashboardTarget = 0;
+  } else if (dashboardTarget + 1 >= targetCameras) {
+    dashboardTarget = -1;
+  } else {
+    ++dashboardTarget;
+  }
+  Serial.printf("TARGET: %s\n", dashboardTargetName().c_str());
+  dirty = true;
+}
+
+void toggleDashboardTarget() {
+  if (targetCameras <= 1) dashboardTarget = 0;
+  if (dashboardTarget < 0) {
+    const bool armAll = armedCameraCount() != targetCameras;
+    for (uint8_t i = 0; i < targetCameras; ++i) cameras[i].armed = armAll;
+    status = armAll ? "ALL ARMED" : "ALL MUTED";
+  } else {
+    Camera& camera = cameras[dashboardTarget];
+    camera.armed = !camera.armed;
+    status = String("C") + (dashboardTarget + 1) + (camera.armed ? " ARMED" : " MUTED");
+  }
+  Serial.printf("TARGET: %s; %u/%u armed\n", status.c_str(), armedCameraCount(), targetCameras);
+  dirty = true;
 }
 
 String cameraName(const Camera& camera) {
@@ -152,6 +202,17 @@ String cameraName(const Camera& camera) {
 String compactName(const String& name, size_t maxLength = 20) {
   if (name.length() <= maxLength) return name;
   return name.substring(0, maxLength - 1) + "~";
+}
+
+void drawFooterLabels(const char* left, const char* right) {
+  tft.fillRect(0, 300, 170, 20, TFT_BLACK);
+  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
+  tft.setTextDatum(BL_DATUM);
+  tft.drawString(left, 5, 313, 2);
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.setTextDatum(BR_DATUM);
+  tft.drawString(right, 165, 313, 2);
+  tft.setTextDatum(TL_DATUM);
 }
 
 void drawCountOptions() {
@@ -166,7 +227,9 @@ void drawCountOptions() {
 
 void drawCountSelectionScreen() {
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.drawString("ALPHABOOP", 8, 12, 4);
+  tft.setTextDatum(TC_DATUM);
+  tft.drawString("ALPHABOOP", 85, 12, 4);
+  tft.setTextDatum(TL_DATUM);
   tft.setTextColor(TFT_ORANGE, TFT_BLACK);
   tft.drawString("by @iffun", 8, 42, 2);
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
@@ -174,13 +237,7 @@ void drawCountSelectionScreen() {
   drawCountOptions();
   tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
   tft.drawString("RESTART TO CHANGE", 8, 256, 2);
-  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
-  tft.setTextDatum(BL_DATUM);
-  tft.drawString("SELECT", 5, 313, 2);
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setTextDatum(BR_DATUM);
-  tft.drawString("NEXT", 165, 313, 2);
-  tft.setTextDatum(TL_DATUM);
+  drawFooterLabels("NEXT", "SELECT");
 }
 
 void drawSelectionBody() {
@@ -214,13 +271,7 @@ void drawSelectionScreen() {
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
   tft.drawString(String("ALPHABOOP ") + configuredCameraCount() + "/" + targetCameras, 4, 5, 2);
   drawSelectionBody();
-  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
-  tft.setTextDatum(BL_DATUM);
-  tft.drawString("SELECT", 5, 313, 2);
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setTextDatum(BR_DATUM);
-  tft.drawString("NEXT", 165, 313, 2);
-  tft.setTextDatum(TL_DATUM);
+  drawFooterLabels("NEXT", "CONNECT");
 }
 
 void multiRowLayout(uint8_t index, int& y, int& height, uint8_t& timerFont) {
@@ -252,14 +303,25 @@ void drawCameraRow(uint8_t index) {
   // Colour is the whole state vocabulary here: red = recording, white =
   // ready/standby, grey = the camera has not linked. No redundant STBY text.
   uint16_t color = camera.recording ? TFT_RED : camera.ready ? TFT_WHITE : TFT_DARKGREY;
-  tft.drawRoundRect(3, y, 164, height, 6, camera.recording ? TFT_RED : TFT_DARKGREY);
+  uint16_t border = camera.recording ? TFT_RED : camera.armed ? TFT_ORANGE : TFT_DARKGREY;
+  tft.drawRoundRect(3, y, 164, height, 6, border);
+  tft.setTextColor(dashboardTarget == (int8_t)index ? TFT_GREEN : TFT_DARKGREY, TFT_BLACK);
+  tft.drawString(dashboardTarget == (int8_t)index ? ">" : " ", 7, y + 7, 2);
+  tft.fillRect(18, y + 8, 5, 5, camera.armed ? TFT_ORANGE : TFT_DARKGREY);
   tft.setTextColor(color, TFT_BLACK);
-  tft.drawString(String("C") + (index + 1), 10, y + 7, 2);
+  tft.drawString(String("C") + (index + 1), 27, y + 7, 2);
   tft.setTextColor(color, TFT_BLACK);
   tft.setTextDatum(TR_DATUM);
   tft.drawString(compactName(cameraName(camera), targetCameras == 2 ? 19 : 16), 159, y + 7, 2);
   tft.setTextDatum(MC_DATUM);
-  tft.drawString(timer, 85, y + (height / 2) + 8, timerFont);
+  if (!camera.ready) {
+    tft.drawString("DISCONNECTED", 85, y + (height / 2) + 8, 2);
+  } else if (!camera.recordingKnown) {
+    tft.drawString("REC STATUS ?", 85, y + (height / 2) + 8, 2);
+  } else {
+    tft.drawString(String(camera.recTimerApproximate && camera.recording ? "~" : "") + timer,
+                   85, y + (height / 2) + 8, timerFont);
+  }
   tft.setTextDatum(TL_DATUM);
 }
 
@@ -272,7 +334,13 @@ void drawSingleTimer(const Camera& camera) {
   uint32_t seconds = camera.recording ? (millis() - camera.recStarted) / 1000 : camera.lastTakeSeconds;
   formatTime(seconds, timer, sizeof(timer));
   tft.setTextColor(camera.recording ? TFT_RED : TFT_WHITE, TFT_BLACK);
-  tft.drawString(timer, SINGLE_LEFT, 96, 7);
+  if (!camera.ready) {
+    tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
+    tft.drawString("OFFLINE", SINGLE_LEFT, 105, 4);
+  } else if (!camera.recordingKnown) {
+    tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
+    tft.drawString("REC ?", SINGLE_LEFT, 105, 4);
+  } else tft.drawString(timer, SINGLE_LEFT, 96, 7);
 }
 
 void drawSingleSummary(const Camera& camera) {
@@ -294,24 +362,22 @@ void drawSingleRecordState(const Camera& camera) {
   tft.fillCircle(14, 68, 9, TFT_RED);
   tft.setTextColor(TFT_RED, TFT_BLACK);
   tft.drawString("REC", 30, 68, 4);
+  if (camera.recTimerApproximate) {
+    tft.setTextColor(TFT_ORANGE, TFT_BLACK);
+    tft.setTextDatum(MR_DATUM);
+    tft.drawString("FROM LINK", 165, 68, 2);
+  }
   tft.setTextDatum(TL_DATUM);
 }
 
 void drawSingleControls() {
   tft.fillRect(0, 230, 170, 33, TFT_BLACK);
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.drawString(String("MODE: ") + controlModeName(), SINGLE_LEFT, 240, 2);
+  tft.drawString(String("TARGET C1: ") + (cameras[0].armed ? "ON" : "OFF"), SINGLE_LEFT, 240, 2);
 }
 
 void drawDashboardFooter() {
-  tft.fillRect(0, 300, 170, 20, TFT_BLACK);
-  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
-  tft.setTextDatum(BL_DATUM);
-  tft.drawString(leftButtonLabel(), 5, 313, 2);
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setTextDatum(BR_DATUM);
-  tft.drawString("MODE", 165, 313, 2);
-  tft.setTextDatum(TL_DATUM);
+  drawFooterLabels("TARGET", actionButtonLabel());
 }
 
 void drawSingleDashboard() {
@@ -335,14 +401,15 @@ void drawMultiDashboard() {
   tft.setTextDatum(TL_DATUM);
   for (uint8_t i = 0; i < targetCameras; ++i) drawCameraRow(i);
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.drawString(String("MODE: ") + controlModeName() + "  ALL LINKED", 8, 265, 2);
+  tft.drawString(String("TARGET: ") + dashboardTargetName() + "  " + armedCameraCount() + "/" +
+                 targetCameras + " ON", 8, 265, 2);
   drawDashboardFooter();
 }
 
 void refreshRecordingDisplay() {
   // Called once a second only while at least one camera records. Do not call
   // redraw(): that clears the entire TFT and produces a visible flash.
-  if (!allCamerasLinked()) return;
+  if (uiState != UiState::DASHBOARD) return;
   if (targetCameras == 1) {
     drawSingleTimer(cameras[0]);
     drawSingleSummary(cameras[0]);
@@ -360,7 +427,7 @@ void refreshRecordingDisplay() {
 
 ScreenView currentScreenView() {
   if (uiState == UiState::SELECT_CAMERA_COUNT) return ScreenView::CAMERA_COUNT;
-  if (!allCamerasLinked()) return ScreenView::CAMERA_LIST;
+  if (uiState == UiState::SELECT_CAMERAS) return ScreenView::CAMERA_LIST;
   return targetCameras == 1 ? ScreenView::SINGLE_DASHBOARD : ScreenView::MULTI_DASHBOARD;
 }
 
@@ -373,8 +440,8 @@ void drawBrightnessToast() {
   tft.setTextDatum(TL_DATUM);
 }
 
-void redraw() {
-  tft.fillScreen(TFT_BLACK);
+void redraw(bool clearScreen = true) {
+  if (clearScreen) tft.fillScreen(TFT_BLACK);
   tft.setTextDatum(TL_DATUM);
   renderedView = currentScreenView();
   if (renderedView == ScreenView::CAMERA_COUNT) drawCountSelectionScreen();
@@ -411,7 +478,8 @@ void refreshCurrentScreen() {
     for (uint8_t i = 0; i < targetCameras; ++i) drawCameraRow(i);
     tft.fillRect(0, 260, 170, 24, TFT_BLACK);
     tft.setTextColor(TFT_CYAN, TFT_BLACK);
-    tft.drawString(String("MODE: ") + controlModeName() + "  ALL LINKED", 8, 265, 2);
+    tft.drawString(String("TARGET: ") + dashboardTargetName() + "  " + armedCameraCount() + "/" +
+                   targetCameras + " ON", 8, 265, 2);
     drawDashboardFooter();
   }
   drawBrightnessToast();
@@ -422,6 +490,10 @@ void clearBrightnessToast() {
   // restoring this small patch is enough.  A full dashboard redraw here makes
   // the display visibly twitch just because a message has politely left.
   tft.fillRoundRect(49, 283, 72, 19, 4, TFT_BLACK);
+  if (renderedView == ScreenView::CAMERA_COUNT) drawFooterLabels("NEXT", "SELECT");
+  else if (renderedView == ScreenView::CAMERA_LIST) drawFooterLabels("NEXT", "CONNECT");
+  else if (renderedView == ScreenView::SINGLE_DASHBOARD ||
+           renderedView == ScreenView::MULTI_DASHBOARD) drawDashboardFooter();
 }
 
 void drawPowerOffCountdown(uint8_t seconds) {
@@ -440,41 +512,123 @@ void restoreAfterPowerCountdown() {
   dirty = false;
 }
 
-void drawBootAnimation() {
-  // A short, deliberately restrained hello. The device has work to do.
-  tft.setTextDatum(MC_DATUM);
-  for (uint8_t frame = 0; frame < 4; ++frame) {
-    tft.fillScreen(TFT_BLACK);
-    tft.setTextColor(frame == 3 ? TFT_GREEN : TFT_DARKGREY, TFT_BLACK);
-    tft.drawString("ALPHABOOP", 85, 150 - frame * 13, 4);
-    delay(110);
+void drawScaledTitle(TFT_eSprite& destination, TFT_eSprite& source,
+                     int sourceWidth, int sourceHeight, int centerX, int centerY,
+                     uint16_t scalePermille, uint16_t color) {
+  const int width = max(1, (sourceWidth * scalePermille) / 1000);
+  const int height = max(1, (sourceHeight * scalePermille) / 1000);
+  const int left = centerX - width / 2;
+  const int top = centerY - height / 2;
+
+  // Max-pool each source region. Thin bitmap-font strokes remain visible while
+  // the title is still far away instead of vanishing between sampled pixels.
+  for (int y = 0; y < height; ++y) {
+    const int sourceTop = (y * sourceHeight) / height;
+    const int sourceBottom = max(sourceTop + 1, ((y + 1) * sourceHeight + height - 1) / height);
+    for (int x = 0; x < width; ++x) {
+      const int sourceLeft = (x * sourceWidth) / width;
+      const int sourceRight = max(sourceLeft + 1, ((x + 1) * sourceWidth + width - 1) / width);
+      bool ink = false;
+      for (int sy = sourceTop; sy < min(sourceBottom, sourceHeight) && !ink; ++sy) {
+        for (int sx = sourceLeft; sx < min(sourceRight, sourceWidth); ++sx) {
+          if (source.readPixel(sx, sy) != TFT_BLACK) {
+            ink = true;
+            break;
+          }
+        }
+      }
+      if (ink && left + x >= 0 && left + x < 170 && top + y >= 0 && top + y < 320) {
+        destination.drawPixel(left + x, top + y, color);
+      }
+    }
   }
-  tft.setTextDatum(TL_DATUM);
 }
 
-bool playWakeHoldAnimation() {
-  // The two-second hold is visible work, not an invisible toll booth. Letters
-  // arrive one by one while LEFT remains pressed; releasing it returns to
-  // sleep without starting Bluetooth or the dashboard.
-  constexpr const char* title = "ALPHABOOP";
-  constexpr uint8_t titleLength = 9;
-  const uint32_t startedAt = millis();
-  uint8_t lettersDrawn = 0;
-  tft.fillScreen(TFT_BLACK);
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.setTextDatum(TL_DATUM);
-
-  while (millis() - startedAt < WAKE_CONFIRM_HOLD_MS) {
-    if (digitalRead(ENTER_BUTTON) != LOW) return false;
-    uint8_t wanted = 1 + ((millis() - startedAt) * titleLength) / 1650;
-    if (wanted > titleLength) wanted = titleLength;
-    if (wanted != lettersDrawn) {
-      lettersDrawn = wanted;
-      tft.drawString(String(title).substring(0, lettersDrawn), 8, 130, 4);
-    }
-    delay(5);
+bool playStartupAnimation(bool requireLeftHold) {
+  // A short star-flight ends on the exact title position used by the camera
+  // count screen. The next UI can therefore appear without a black transition.
+  TFT_eSprite frame(&tft);
+  frame.setColorDepth(8);
+  if (!frame.createSprite(170, 320)) {
+    Serial.println("DISPLAY: startup sprite allocation failed");
+    tft.fillScreen(TFT_BLACK);
+    return !requireLeftHold || digitalRead(SELECT_BUTTON) == LOW;
   }
-  return digitalRead(ENTER_BUTTON) == LOW;
+
+  constexpr int8_t starDx[] = {-12, -9, -6, -3, 3, 6, 9, 12, -11, -7, -4, 4, 7, 11, -10, -5, 5, 10};
+  constexpr int8_t starDy[] = {-7, -12, -5, -11, -10, -5, -12, -7, 6, 11, 5, 5, 11, 6, 1, -2, 2, -1};
+  constexpr uint8_t starPhase[] = {0, 37, 71, 18, 52, 89, 28, 63, 9, 46, 82, 24, 58, 95, 33, 76, 14, 67};
+  constexpr uint8_t frames = 30;
+  constexpr uint16_t frameMs = STARTUP_ANIMATION_MS / frames;
+  TFT_eSprite title(&tft);
+  title.setColorDepth(8);
+  if (!title.createSprite(160, 38)) {
+    frame.deleteSprite();
+    tft.fillScreen(TFT_BLACK);
+    Serial.println("DISPLAY: title sprite allocation failed");
+    return !requireLeftHold || digitalRead(SELECT_BUTTON) == LOW;
+  }
+  title.fillSprite(TFT_BLACK);
+  title.setTextDatum(TL_DATUM);
+  title.setTextColor(TFT_WHITE, TFT_BLACK);
+  title.drawString("ALPHABOOP", 0, 0, 4);
+  const int titleWidth = title.textWidth("ALPHABOOP", 4);
+  const int titleHeight = title.fontHeight(4);
+  const int finalCenterY = 12 + titleHeight / 2;
+
+  for (uint8_t f = 0; f < frames; ++f) {
+    if (requireLeftHold && digitalRead(SELECT_BUTTON) != LOW) {
+      title.deleteSprite();
+      frame.deleteSprite();
+      return false;
+    }
+    frame.fillSprite(TFT_BLACK);
+
+    // Points accelerate away from the centre and become short streaks. During
+    // the title move they thin out until the final frame is already the UI.
+    if (f < frames - 1) {
+      for (uint8_t i = 0; i < sizeof(starDx); ++i) {
+        if (f >= 21 && (i % 8) < f - 20) continue;
+        const int travel = (f * 11 + starPhase[i]) % 120;
+        const int radius = 2 + (travel * travel) / 85;
+        const int previousRadius = max(0, radius - 7 - travel / 24);
+        const int x = 85 + (starDx[i] * radius) / 12;
+        const int y = 150 + (starDy[i] * radius) / 12;
+        const int oldX = 85 + (starDx[i] * previousRadius) / 12;
+        const int oldY = 150 + (starDy[i] * previousRadius) / 12;
+        if (x < 0 || x >= 170 || y < 0 || y >= 320) continue;
+        const uint16_t color = i % 7 == 0 ? TFT_ORANGE : i % 3 == 0 ? TFT_CYAN : TFT_WHITE;
+        frame.drawLine(oldX, oldY, x, y, color);
+        if (travel > 75) frame.fillRect(x, y, 2, 2, color);
+      }
+    }
+
+    // One uninterrupted vertical fly-by. X stays on the screen centre for
+    // every frame: the title approaches from far away, reaches full size near
+    // the middle, then keeps travelling upward into its final header position.
+    const int progress = (f * 1000) / (frames - 1);
+    const int titleX = 85;
+    const int titleY = 205 -
+        ((205 - finalCenterY) * progress * progress) / 1000000;
+    int titleScale;
+    if (progress <= 550) {
+      const int approach = (progress * 1000) / 550;
+      titleScale = 180 + (940 * approach * approach) / 1000000;
+    } else {
+      const int settle = ((progress - 550) * 1000) / 450;
+      titleScale = 1120 - (120 * settle) / 1000;
+    }
+    const uint16_t titleColor = titleScale < 360 ? TFT_DARKGREY :
+                                titleScale < 650 ? TFT_LIGHTGREY : TFT_WHITE;
+    drawScaledTitle(frame, title, titleWidth, titleHeight, titleX, titleY, titleScale, titleColor);
+
+    frame.pushSprite(0, 0);
+    delay(frameMs);
+  }
+  title.deleteSprite();
+  frame.deleteSprite();
+  tft.setTextDatum(TL_DATUM);
+  return !requireLeftHold || digitalRead(SELECT_BUTTON) == LOW;
 }
 
 [[noreturn]] void enterDeepSleep() {
@@ -487,11 +641,11 @@ bool playWakeHoldAnimation() {
   // INPUT_PULLUP belongs to the digital GPIO peripheral and does not remain
   // reliable in deep sleep. GPIO0 then floats and politely wakes us over and
   // over. Keep its RTC pull-up enabled instead; LEFT is active-low.
-  rtc_gpio_init(static_cast<gpio_num_t>(ENTER_BUTTON));
-  rtc_gpio_set_direction(static_cast<gpio_num_t>(ENTER_BUTTON), RTC_GPIO_MODE_INPUT_ONLY);
-  rtc_gpio_pullup_en(static_cast<gpio_num_t>(ENTER_BUTTON));
-  rtc_gpio_pulldown_dis(static_cast<gpio_num_t>(ENTER_BUTTON));
-  esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(ENTER_BUTTON), 0);
+  rtc_gpio_init(static_cast<gpio_num_t>(SELECT_BUTTON));
+  rtc_gpio_set_direction(static_cast<gpio_num_t>(SELECT_BUTTON), RTC_GPIO_MODE_INPUT_ONLY);
+  rtc_gpio_pullup_en(static_cast<gpio_num_t>(SELECT_BUTTON));
+  rtc_gpio_pulldown_dis(static_cast<gpio_num_t>(SELECT_BUTTON));
+  esp_sleep_enable_ext0_wakeup(static_cast<gpio_num_t>(SELECT_BUTTON), 0);
   esp_deep_sleep_start();
   while (true) delay(1000);
 }
@@ -501,21 +655,26 @@ int cameraIndexForNotify(BLERemoteCharacteristic* characteristic) {
   return -1;
 }
 
-void statusNotify(BLERemoteCharacteristic* characteristic, uint8_t* data, size_t length, bool) {
-  int index = cameraIndexForNotify(characteristic);
-  if (index < 0 || length != 3 || data[0] != 0x02) return;
+void applyStatusPacket(uint8_t index, const uint8_t* data, size_t length, const char* source) {
+  if (index >= targetCameras || length != 3 || data[0] != 0x02) return;
   Camera& camera = cameras[index];
-  Serial.printf("C%d FF02: %02X %02X %02X\n", index + 1, data[0], data[1], data[2]);
+  Serial.printf("C%d FF02 %s: %02X %02X %02X\n", index + 1, source, data[0], data[1], data[2]);
   if (data[1] == 0xD5) {
-    bool nowRecording = data[2] == 0x20;
-    if (nowRecording && !camera.recording) {
+    const bool nowRecording = data[2] == 0x20;
+    const bool wasKnown = camera.recordingKnown;
+    const bool wasRecording = camera.recording;
+    if (nowRecording && (!wasKnown || !wasRecording)) {
       camera.recStarted = millis();
+      camera.recTimerApproximate = !camera.lastRecordCommandAt ||
+                                   millis() - camera.lastRecordCommandAt > 3000;
       ++camera.takeCount;
-    } else if (!nowRecording && camera.recording) {
+    } else if (!nowRecording && wasKnown && wasRecording) {
       camera.lastTakeSeconds = (millis() - camera.recStarted) / 1000;
       camera.sessionSeconds += camera.lastTakeSeconds;
+      camera.recTimerApproximate = false;
     }
     camera.recording = nowRecording;
+    camera.recordingKnown = true;
   } else if (data[1] == 0x3F) {
     camera.focusKnown = true;
     camera.focusLocked = data[2] == 0x20;
@@ -523,6 +682,25 @@ void statusNotify(BLERemoteCharacteristic* characteristic, uint8_t* data, size_t
     camera.shutterActive = data[2] == 0x20;
   }
   dirty = true;
+}
+
+void statusNotify(BLERemoteCharacteristic* characteristic, uint8_t* data, size_t length, bool) {
+  const int index = cameraIndexForNotify(characteristic);
+  if (index < 0) return;
+  applyStatusPacket(index, data, length, "NOTIFY");
+}
+
+bool readCameraStatus(uint8_t index, const char* source) {
+  Camera& camera = cameras[index];
+  if (!camera.ready || !camera.notify || !camera.notifyReadable) return false;
+  camera.lastStatusRead = millis();
+  const std::string value = camera.notify->readValue();
+  if (value.size() != 3) {
+    Serial.printf("C%d FF02 %s: read returned %u bytes\n", index + 1, source, (unsigned)value.size());
+    return false;
+  }
+  applyStatusPacket(index, reinterpret_cast<const uint8_t*>(value.data()), value.size(), source);
+  return true;
 }
 
 void saveCameraSlot(uint8_t index) {
@@ -574,9 +752,20 @@ class ClientEvents : public BLEClientCallbacks {
     camera.serviceDiscoveryStarted = false;
     camera.command = nullptr;
     camera.notify = nullptr;
+    camera.notifyReadable = false;
+    camera.recording = false;
+    camera.recordingKnown = false;
+    camera.recTimerApproximate = false;
+    camera.lastReconnectAttempt = millis();
+    camera.focusKnown = false;
+    camera.focusLocked = false;
+    camera.shutterActive = false;
     camera.buttonReleasePending = false;
     camera.photoStep = PhotoStep::IDLE;
-    if (connectingSlot == slot_) connectingSlot = -1;
+    if (connectingSlot == slot_) {
+      connectingSlot = -1;
+      connectingStartedAt = 0;
+    }
     status = camera.pairingFailed ? "OPEN CAMERA: PAIRING" : String("C") + (slot_ + 1) + " DISCONNECTED";
     Serial.printf("C%d BLE: disconnected; pairing_failed=%d\n", slot_ + 1, camera.pairingFailed);
     dirty = true;
@@ -598,7 +787,6 @@ bool sonyPairingEnabled(const std::string& data) {
 
 class Scanner : public BLEAdvertisedDeviceCallbacks {
   void onResult(BLEAdvertisedDevice advertised) override {
-    if (devices.size() >= 32) return;
     String address(advertised.getAddress().toString().c_str());
     String name = advertised.haveName() ? String(advertised.getName().c_str()) : String();
     std::string manufacturer = advertised.haveManufacturerData() ? advertised.getManufacturerData() : std::string();
@@ -612,9 +800,11 @@ class Scanner : public BLEAdvertisedDeviceCallbacks {
       device.name = name.isEmpty() ? device.name : name;
       device.sony = isSony;
       device.pairingReady = pairingReady;
+      device.lastSeen = millis();
       if (changed) dirty = true;
       return;
     }
+    if (devices.size() >= 32) return;
     if (name.isEmpty()) name = "SONY CAMERA";
     if (isSony) { devices.insert(devices.begin(), {name, address, true, pairingReady}); selected = 0; }
     else devices.push_back({name, address, false, false});
@@ -658,11 +848,24 @@ bool discoverSonyService(uint8_t index) {
     camera.client->disconnect();
     return false;
   }
-  camera.notify->registerForNotify(statusNotify);
+  camera.recordingKnown = false;
+  camera.notifyReadable = camera.notify->canRead();
   camera.ready = true;
-  if (connectingSlot == index) connectingSlot = -1;
+  camera.notify->registerForNotify(statusNotify);
+  if (connectingSlot == index) {
+    connectingSlot = -1;
+    connectingStartedAt = 0;
+  }
   status = String("C") + (index + 1) + " ALPHABOOP LINK";
-  Serial.printf("C%d SONY: FF01/FF02 ready\n", index + 1);
+  Serial.printf("C%d SONY: FF01/FF02 ready; FF02 read=%d notify=%d\n", index + 1,
+                camera.notifyReadable, camera.notify->canNotify());
+  if (camera.notifyReadable) readCameraStatus(index, "INITIAL READ");
+  else Serial.printf("C%d FF02: notify-only; waiting for camera truth\n", index + 1);
+  if (uiState == UiState::SELECT_CAMERAS && allCamerasLinked()) {
+    uiState = UiState::DASHBOARD;
+    dashboardTarget = targetCameras == 1 ? 0 : -1;
+    Serial.println("UI: initial camera set ready; dashboard locked in");
+  }
   dirty = true;
   return true;
 }
@@ -675,9 +878,10 @@ bool sendSonyCommand(Camera& camera, const char* label, uint8_t code) {
   return true;
 }
 
-void sendMomentaryButtonAll(const char* label, uint8_t downCode, uint8_t upCode) {
+void sendMomentaryButtonArmed(const char* label, uint8_t downCode, uint8_t upCode) {
   for (uint8_t i = 0; i < targetCameras; ++i) {
     Camera& camera = cameras[i];
+    if (!camera.armed) continue;
     if (!sendSonyCommand(camera, label, downCode)) continue;
     camera.pendingReleaseCode = upCode;
     camera.pendingReleaseLabel = label;
@@ -686,35 +890,37 @@ void sendMomentaryButtonAll(const char* label, uint8_t downCode, uint8_t upCode)
   }
 }
 
-void sendRecordClickAll(const char* label) {
-  Serial.printf("REC ALL: %s\n", label);
-  sendMomentaryButtonAll("REC BUTTON DOWN", 0x0F, 0x0E);
-}
-
-void startPhotoSequenceAll() {
+void sendRecordClickArmed(bool start, const char* label) {
+  uint8_t sent = 0;
+  Serial.printf("REC ARMED: %s\n", label);
   for (uint8_t i = 0; i < targetCameras; ++i) {
     Camera& camera = cameras[i];
+    if (!camera.armed || !camera.ready) continue;
+    const bool eligible = start ? (!camera.recordingKnown || !camera.recording)
+                                : (camera.recordingKnown && camera.recording);
+    if (!eligible || !sendSonyCommand(camera, "REC BUTTON DOWN", 0x0F)) continue;
+    camera.lastRecordCommandAt = millis();
+    camera.pendingReleaseCode = 0x0E;
+    camera.pendingReleaseLabel = "REC BUTTON";
+    camera.buttonReleasePending = true;
+    camera.buttonReleaseAt = millis() + 80;
+    ++sent;
+  }
+  if (!sent) {
+    status = !armedCameraCount() ? "NO TARGETS" : start ? "NO CAMERA TO START" : "NO CAMERA TO STOP";
+    Serial.printf("REC ARMED: nothing sent (%s)\n", status.c_str());
+    dirty = true;
+  }
+}
+
+void startPhotoSequenceArmed() {
+  for (uint8_t i = 0; i < targetCameras; ++i) {
+    Camera& camera = cameras[i];
+    if (!camera.armed) continue;
     if (!sendSonyCommand(camera, "PHOTO HALF DOWN", 0x07)) continue;
     camera.photoStep = PhotoStep::FULL_DOWN;
     camera.photoStepAt = millis() + 250;
   }
-}
-
-void runSelectedAction() {
-  switch (controlMode) {
-    case ControlMode::REC: sendRecordClickAll(anyRecording() ? "STOP" : "START"); break;
-    case ControlMode::AF_ON: sendMomentaryButtonAll("AF-ON", 0x15, 0x14); break;
-    case ControlMode::PHOTO: startPhotoSequenceAll(); break;
-    case ControlMode::C1: sendMomentaryButtonAll("C1", 0x21, 0x20); break;
-  }
-}
-
-void nextControlMode() {
-  controlMode = controlMode == ControlMode::REC ? ControlMode::AF_ON :
-                controlMode == ControlMode::AF_ON ? ControlMode::PHOTO :
-                controlMode == ControlMode::PHOTO ? ControlMode::C1 : ControlMode::REC;
-  Serial.printf("MODE: %d\n", (int)controlMode);
-  dirty = true;
 }
 
 int firstFreeSlot() {
@@ -738,6 +944,7 @@ void beginManualSelection() {
   for (uint8_t i = 0; i < targetCameras; ++i) {
     Camera& camera = cameras[i];
     camera.desired = false;
+    camera.armed = true;
     camera.transportConnected = false;
     camera.securityComplete = false;
     camera.securityOK = false;
@@ -745,17 +952,26 @@ void beginManualSelection() {
     camera.ready = false;
     camera.pairingFailed = false;
     camera.recording = false;
+    camera.recordingKnown = false;
+    camera.recTimerApproximate = false;
+    camera.notifyReadable = false;
     camera.focusKnown = false;
     camera.focusLocked = false;
     camera.address = "";
     camera.name = String("CAMERA ") + (i + 1);
   }
   selected = 0;
+  dashboardTarget = targetCameras == 1 ? 0 : -1;
 }
 
 bool connectDeviceToSlot(uint8_t slot, int deviceIndex) {
   if (connectingSlot >= 0 || deviceIndex < 0 || deviceIndex >= (int)devices.size()) return false;
-  const Device& device = devices[deviceIndex];
+  BLEDevice::getScan()->stop();
+  scanInProgress = false;
+  // The callback is now quiet, so no insertion can invalidate this copy while
+  // BLE begins the connection.
+  if (deviceIndex >= (int)devices.size()) return false;
+  const Device device = devices[deviceIndex];
   if (!device.sony) { status = "SELECT SONY CAMERA"; dirty = true; return false; }
   Camera& camera = cameras[slot];
   camera.name = device.name;
@@ -765,11 +981,11 @@ bool connectDeviceToSlot(uint8_t slot, int deviceIndex) {
   camera.securityComplete = false;
   camera.securityOK = false;
   camera.serviceDiscoveryStarted = false;
+  camera.lastReconnectAttempt = millis();
   status = String("C") + (slot + 1) + " CONNECTING...";
   dirty = true;
   connectingSlot = slot;
-  BLEDevice::getScan()->stop();
-  scanInProgress = false;
+  connectingStartedAt = millis();
   if (!camera.client) {
     camera.client = BLEDevice::createClient();
     camera.client->setClientCallbacks(new ClientEvents(slot));
@@ -778,6 +994,8 @@ bool connectDeviceToSlot(uint8_t slot, int deviceIndex) {
   BLEAddress address(device.address.c_str());
   if (!camera.client->connect(address)) {
     connectingSlot = -1;
+    connectingStartedAt = 0;
+    camera.transportConnected = false;
     status = "LINK FAILED";
     dirty = true;
     return false;
@@ -788,9 +1006,63 @@ bool connectDeviceToSlot(uint8_t slot, int deviceIndex) {
 bool connectSelected() {
   if (devices.empty()) return false;
   int slot = slotForAddress(devices[selected].address);
+  if (slot >= 0 && (cameras[slot].ready || cameras[slot].transportConnected)) {
+    status = String("ALREADY C") + (slot + 1);
+    Serial.printf("CONNECT: %s already occupies C%d\n", devices[selected].address.c_str(), slot + 1);
+    dirty = true;
+    return false;
+  }
   if (slot < 0) slot = firstFreeSlot();
   if (slot < 0) { status = String(targetCameras) + " CAMERA SLOTS FULL"; dirty = true; return false; }
   return connectDeviceToSlot(slot, selected);
+}
+
+void processConnectionTimeout() {
+  if (connectingSlot < 0 || !connectingStartedAt ||
+      millis() - connectingStartedAt < CONNECT_TIMEOUT_MS) return;
+  const int slot = connectingSlot;
+  Camera& camera = cameras[slot];
+  connectingSlot = -1;
+  connectingStartedAt = 0;
+  status = String("C") + (slot + 1) + " LINK TIMEOUT";
+  Serial.printf("C%d CONNECT: timed out after %lu ms\n", slot + 1, CONNECT_TIMEOUT_MS);
+  if (camera.client && camera.client->isConnected()) {
+    camera.client->disconnect();
+  } else {
+    camera.transportConnected = false;
+    camera.securityComplete = false;
+    camera.securityOK = false;
+    camera.serviceDiscoveryStarted = false;
+  }
+  dirty = true;
+}
+
+void attemptNextReconnect() {
+  if (uiState != UiState::DASHBOARD || connectingSlot >= 0) return;
+  for (uint8_t i = 0; i < targetCameras; ++i) {
+    Camera& camera = cameras[i];
+    if (!camera.desired || camera.ready || camera.transportConnected) continue;
+    if (millis() - camera.lastReconnectAttempt < RECONNECT_COOLDOWN_MS) continue;
+    const int deviceIndex = deviceIndexForAddress(camera.address);
+    if (deviceIndex < 0) continue;
+    if (millis() - devices[deviceIndex].lastSeen > 3000) continue;
+    Serial.printf("C%d RECONNECT: camera advertisement returned\n", i + 1);
+    connectDeviceToSlot(i, deviceIndex);
+    return;
+  }
+}
+
+void pollOneReadableStatus() {
+  if (uiState != UiState::DASHBOARD) return;
+  for (uint8_t checked = 0; checked < targetCameras; ++checked) {
+    const uint8_t index = (statusReadCursor + checked) % targetCameras;
+    Camera& camera = cameras[index];
+    if (!camera.ready || !camera.notifyReadable ||
+        millis() - camera.lastStatusRead < STATUS_READ_INTERVAL_MS) continue;
+    statusReadCursor = (index + 1) % targetCameras;
+    readCameraStatus(index, "POLL");
+    return;
+  }
 }
 
 bool pressed(Key& key) {
@@ -877,14 +1149,21 @@ void handleSerialCommand() {
   if (!Serial.available()) return;
   String input = Serial.readStringUntil('\n');
   input.trim(); input.toUpperCase();
-  if (input == "REC") sendRecordClickAll("SERIAL");
-  else if (input == "AF") sendMomentaryButtonAll("AF-ON", 0x15, 0x14);
-  else if (input == "PHOTO") startPhotoSequenceAll();
-  else if (input == "C1") sendMomentaryButtonAll("C1", 0x21, 0x20);
-  else if (input == "MODE") nextControlMode();
+  if (input == "REC") sendRecordClickArmed(!anyArmedRecording(), "SERIAL");
+  else if (input == "START") sendRecordClickArmed(true, "SERIAL START");
+  else if (input == "STOP") sendRecordClickArmed(false, "SERIAL STOP");
+  else if (input == "AF") sendMomentaryButtonArmed("AF-ON", 0x15, 0x14);
+  else if (input == "PHOTO") startPhotoSequenceArmed();
+  else if (input == "C1") sendMomentaryButtonArmed("C1", 0x21, 0x20);
+  else if (input == "NEXT") cycleDashboardTarget();
+  else if (input == "TOGGLE") toggleDashboardTarget();
   else if (input == "STATUS") {
-    for (uint8_t i = 0; i < targetCameras; ++i) Serial.printf("C%d desired=%d ready=%d rec=%d addr=%s\n", i + 1, cameras[i].desired, cameras[i].ready, cameras[i].recording, cameras[i].address.c_str());
-  } else Serial.println("SERIAL COMMAND: REC, AF, PHOTO, C1, MODE, STATUS");
+    for (uint8_t i = 0; i < targetCameras; ++i) {
+      Serial.printf("C%d desired=%d armed=%d ready=%d rec_known=%d rec=%d addr=%s\n",
+                    i + 1, cameras[i].desired, cameras[i].armed, cameras[i].ready,
+                    cameras[i].recordingKnown, cameras[i].recording, cameras[i].address.c_str());
+    }
+  } else Serial.println("SERIAL COMMAND: START, STOP, REC, NEXT, TOGGLE, AF, PHOTO, C1, STATUS");
 }
 
 void setup() {
@@ -893,7 +1172,7 @@ void setup() {
   esp_log_level_set("*", ESP_LOG_DEBUG);
   Serial.println("\n=== ALPHABOOP MULTI-CAMERA BOOT (SELECT 1-4) ===");
   const bool wokeFromLeftButton = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
-  if (wokeFromLeftButton) Serial.println("POWER: left-button wake detected; waiting two seconds before display power");
+  if (wokeFromLeftButton) Serial.println("POWER: left-button wake detected; running one-second confirmation animation");
   // Keep the original namespace so existing camera pairings survive the rename.
   preferences.begin("sony-tally", false);
   // Migrate the first successful single-camera build to C1 automatically.
@@ -906,8 +1185,8 @@ void setup() {
   }
   // GPIO0 wakes us through the RTC domain. Return it to regular GPIO before
   // the ordinary button debouncer takes over after waking.
-  rtc_gpio_deinit(static_cast<gpio_num_t>(ENTER_BUTTON));
-  pinMode(ENTER_BUTTON, INPUT_PULLUP); pinMode(NEXT_BUTTON, INPUT_PULLUP);
+  rtc_gpio_deinit(static_cast<gpio_num_t>(SELECT_BUTTON));
+  pinMode(SELECT_BUTTON, INPUT_PULLUP); pinMode(ACTION_BUTTON, INPUT_PULLUP);
   pinMode(PERIPHERAL_POWER, OUTPUT);
   digitalWrite(PERIPHERAL_POWER, HIGH);
   tft.init(); tft.setRotation(0);
@@ -916,13 +1195,15 @@ void setup() {
   // a brightness gesture, so it gets no DIM toast.
   applyBrightness(false);
   if (wokeFromLeftButton) {
-    if (!playWakeHoldAnimation()) {
-      Serial.println("POWER: wake cancelled before two seconds");
+    if (!playStartupAnimation(true)) {
+      Serial.println("POWER: wake cancelled before animation completed");
       enterDeepSleep();
     }
     Serial.println("POWER: wake confirmed");
-  } else drawBootAnimation();
-  redraw(); dirty = false;
+  } else {
+    playStartupAnimation(false);
+  }
+  redraw(false); dirty = false;
   BLEDevice::init("Alphaboop");
   BLEDevice::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT);
   BLEDevice::setSecurityCallbacks(new Security());
@@ -933,19 +1214,21 @@ void setup() {
   security->setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
   BLEDevice::getScan()->setAdvertisedDeviceCallbacks(new Scanner());
   BLEDevice::getScan()->setActiveScan(true);
+  devices.reserve(32);
 }
 
 void loop() {
   handleSerialCommand();
-  bool nextPressed = pressed(next);
-  bool enterPressed = pressed(enter);
-  bool nextShortReleased = false;
+  const bool selectPressed = pressed(selectKey);
+  const bool actionPressed = pressed(actionKey);
+  bool selectShortReleased = false;
+  bool actionShortReleased = false;
 
   // The wake button is held low when deep sleep ends. Wait for both buttons
   // to be released before accepting input, otherwise waking could also fire
   // REC. That would be a surprisingly literal power-on self-test.
   if (!inputsArmed) {
-    if (digitalRead(ENTER_BUTTON) == HIGH && digitalRead(NEXT_BUTTON) == HIGH) {
+    if (digitalRead(SELECT_BUTTON) == HIGH && digitalRead(ACTION_BUTTON) == HIGH) {
       if (!inputsReleasedAt) inputsReleasedAt = millis();
       if (millis() - inputsReleasedAt >= 40) inputsArmed = true;
     } else {
@@ -955,41 +1238,66 @@ void loop() {
     return;
   }
 
-  // RIGHT: tap = NEXT/MODE; 0.7 s = dim; keep holding for the three-second
-  // full-screen power countdown. A short action only fires on
-  // release, so a hold cannot also change the current mode.
-  if (nextPressed) {
-    nextHeld = true;
-    nextLongHandled = false;
+  // LEFT owns navigation and the device-level hold timeline. RIGHT owns REC.
+  // Keeping power on one button makes the controls usable without discovering
+  // a secret handshake between two pieces of orange plastic.
+  if (selectPressed) {
+    selectHeld = true;
+    selectLongHandled = false;
+    selectPressedAt = millis();
     powerOffCountdownActive = false;
     powerOffSecondsShown = 0;
-    nextPressedAt = millis();
   }
-  if (nextHeld && !next.stable && !nextLongHandled && millis() - nextPressedAt >= BRIGHTNESS_HOLD_MS) {
-    cycleBrightness();
-    nextLongHandled = true;
+  if (actionPressed) {
+    actionHeld = true;
+    actionLongHandled = false;
+    actionPressedAt = millis();
   }
-  if (nextHeld && !next.stable && millis() - nextPressedAt >= POWER_COUNTDOWN_START_MS) {
-    const uint32_t heldFor = millis() - nextPressedAt;
-    if (heldFor >= POWER_OFF_HOLD_MS) enterDeepSleep();
-    const uint8_t seconds = 2 - ((heldFor - POWER_COUNTDOWN_START_MS) / 1000);
-    if (!powerOffCountdownActive) {
-      powerOffCountdownActive = true;
-      brightnessToastUntil = 0;
-      clearBrightnessToast();
+
+  if (selectHeld && !selectKey.stable) {
+    const uint32_t heldFor = millis() - selectPressedAt;
+    if (!selectLongHandled && heldFor >= BRIGHTNESS_HOLD_MS) {
+      cycleBrightness();
+      selectLongHandled = true;
     }
-    if (seconds != powerOffSecondsShown) {
-      powerOffSecondsShown = seconds;
-      drawPowerOffCountdown(seconds);
+    if (heldFor >= POWER_COUNTDOWN_START_MS) {
+      if (heldFor >= POWER_OFF_HOLD_MS) enterDeepSleep();
+      const uint8_t seconds = 2 - ((heldFor - POWER_COUNTDOWN_START_MS) / 1000);
+      if (!powerOffCountdownActive) {
+        powerOffCountdownActive = true;
+        brightnessToastUntil = 0;
+        clearBrightnessToast();
+      }
+      if (seconds != powerOffSecondsShown) {
+        powerOffSecondsShown = seconds;
+        drawPowerOffCountdown(seconds);
+      }
     }
   }
-  if (nextHeld && next.stable) {
-    if (!nextLongHandled) nextShortReleased = true;
+  if (actionHeld && !actionKey.stable && !actionLongHandled &&
+      millis() - actionPressedAt >= STOP_HOLD_MS) {
+    if (uiState == UiState::DASHBOARD) sendRecordClickArmed(false, "HOLD STOP");
+    actionLongHandled = true;
+  }
+  if (selectHeld && selectKey.stable) {
+    const uint32_t heldFor = millis() - selectPressedAt;
     if (powerOffCountdownActive) restoreAfterPowerCountdown();
     powerOffCountdownActive = false;
     powerOffSecondsShown = 0;
-    nextHeld = false;
+    if (!selectLongHandled) {
+      if (uiState == UiState::DASHBOARD && heldFor >= TARGET_TOGGLE_HOLD_MS) {
+        toggleDashboardTarget();
+      } else if (heldFor < TARGET_TOGGLE_HOLD_MS) {
+        selectShortReleased = true;
+      }
+    }
+    selectHeld = false;
   }
+  if (actionHeld && actionKey.stable) {
+    if (!actionLongHandled) actionShortReleased = true;
+    actionHeld = false;
+  }
+
   if (powerOffCountdownActive) {
     // Do not let REC-timer refreshes draw over the intentional power screen.
     // The BLE callback continues to receive the truth in the background.
@@ -1005,11 +1313,11 @@ void loop() {
   // Camera count is deliberately chosen on every boot. It lets the same
   // Alphaboop work as a compact one-camera remote or a four-camera master.
   if (uiState == UiState::SELECT_CAMERA_COUNT) {
-    if (nextShortReleased) {
+    if (selectShortReleased) {
       targetCameras = targetCameras == MAX_CAMERAS ? 1 : targetCameras + 1;
       dirty = true;
     }
-    if (enterPressed) {
+    if (actionShortReleased) {
       beginManualSelection();
       uiState = UiState::SELECT_CAMERAS;
       status = String("SELECT CAMERA 1/") + targetCameras;
@@ -1020,6 +1328,7 @@ void loop() {
     return;
   }
 
+  processConnectionTimeout();
   for (uint8_t i = 0; i < targetCameras; ++i) {
     Camera& camera = cameras[i];
     if (camera.transportConnected && camera.securityComplete && camera.securityOK && !camera.ready && !camera.serviceDiscoveryStarted) {
@@ -1028,25 +1337,18 @@ void loop() {
     }
   }
   if (!scanInProgress && connectingSlot < 0 && millis() - lastScan > 1500) startBackgroundScan();
+  attemptNextReconnect();
+  pollOneReadableStatus();
 
-  if (!allCamerasLinked()) {
-    if (nextShortReleased && !devices.empty()) { selected = (selected + 1) % devices.size(); dirty = true; }
-    if (enterPressed) connectSelected();
-  } else {
-    if (nextShortReleased) nextControlMode();
-    if (enterPressed) {
-      if (controlMode == ControlMode::REC) {
-        enterHeld = true; enterLongHandled = false; enterPressedAt = millis();
-      } else runSelectedAction();
+  if (uiState == UiState::SELECT_CAMERAS) {
+    if (selectShortReleased && !devices.empty()) {
+      selected = (selected + 1) % devices.size();
+      dirty = true;
     }
-    if (controlMode == ControlMode::REC && enterHeld && !enter.stable && !enterLongHandled && millis() - enterPressedAt >= STOP_HOLD_MS) {
-      if (anyRecording()) sendRecordClickAll("STOP");
-      enterLongHandled = true;
-    }
-    if (enterHeld && enter.stable) {
-      if (controlMode == ControlMode::REC && !enterLongHandled && !anyRecording()) sendRecordClickAll("START");
-      enterHeld = false;
-    }
+    if (actionShortReleased) connectSelected();
+  } else if (uiState == UiState::DASHBOARD) {
+    if (selectShortReleased) cycleDashboardTarget();
+    if (actionShortReleased) sendRecordClickArmed(true, "TAP START");
   }
   processCameraTimers();
   if (anyRecording() && millis() - lastTimer > 1000) {
