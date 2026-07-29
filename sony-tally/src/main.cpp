@@ -14,12 +14,14 @@ constexpr int PERIPHERAL_POWER = 15; // required to power LCD/peripherals from b
 constexpr int SINGLE_LEFT = 6;
 constexpr uint8_t MAX_CAMERAS = 4;
 constexpr uint32_t STOP_HOLD_MS = 700;
+constexpr uint32_t TARGET_TOGGLE_HOLD_MS = 650;
 constexpr uint32_t BRIGHTNESS_HOLD_MS = 500;
 constexpr uint32_t POWER_COUNTDOWN_START_MS = 1500;
 constexpr uint32_t POWER_OFF_HOLD_MS = 3500;
 constexpr uint32_t STARTUP_ANIMATION_MS = 1050;
 constexpr uint32_t RECONNECT_COOLDOWN_MS = 5000;
 constexpr uint32_t STATUS_READ_INTERVAL_MS = 5000;
+constexpr uint32_t CONNECT_TIMEOUT_MS = 15000;
 // The T-Display-S3's backlight driver is not PWM: it changes between its
 // sixteen hardware levels by counting rising edges on GPIO38. This mirrors
 // LilyGO's factory firmware. An ordinary PWM signal occasionally lands on a
@@ -30,10 +32,9 @@ constexpr const char* BRIGHTNESS_LABELS[] = {"100%", "50%", "MIN"};
 const BLEUUID SONY_SERVICE("8000FF00-FF00-FFFF-FFFF-FFFFFFFFFFFF");
 const BLEUUID FF01((uint16_t)0xFF01), FF02((uint16_t)0xFF02);
 
-enum class ControlMode { REC, TARGETS, AF_ON, PHOTO, C1 };
 enum class PhotoStep { IDLE, FULL_DOWN, HALF_UP, FULL_UP };
-enum class UiState { SELECT_CAMERA_COUNT, SELECT_CAMERAS, TARGET_EDITOR, DASHBOARD };
-enum class ScreenView { NONE, CAMERA_COUNT, CAMERA_LIST, TARGET_EDITOR, SINGLE_DASHBOARD, MULTI_DASHBOARD };
+enum class UiState { SELECT_CAMERA_COUNT, SELECT_CAMERAS, DASHBOARD };
+enum class ScreenView { NONE, CAMERA_COUNT, CAMERA_LIST, SINGLE_DASHBOARD, MULTI_DASHBOARD };
 
 struct Device {
   String name;
@@ -92,22 +93,26 @@ bool dirty = true;
 ScreenView renderedView = ScreenView::NONE;
 int selected = 0;
 int connectingSlot = -1; // Pair one new camera at a time. Sony security is a one-conversation professional.
+uint32_t connectingStartedAt = 0;
 uint32_t lastScan = 0, lastTimer = 0;
 String status = "SCANNING...";
-ControlMode controlMode = ControlMode::REC;
 UiState uiState = UiState::SELECT_CAMERA_COUNT;
 uint8_t targetCameras = 1;
+int8_t dashboardTarget = -1; // -1 means ALL, otherwise C1..C4.
 bool actionHeld = false, actionLongHandled = false;
 uint32_t actionPressedAt = 0;
 bool selectHeld = false, selectLongHandled = false;
 uint32_t selectPressedAt = 0;
+bool powerChordActive = false;
+bool powerChordBrightnessHandled = false;
+bool suppressButtonsUntilReleased = false;
+uint32_t powerChordStartedAt = 0;
 bool powerOffCountdownActive = false;
 uint8_t powerOffSecondsShown = 0;
 bool inputsArmed = false;
 uint32_t inputsReleasedAt = 0;
 uint8_t brightnessIndex = 0;
 uint32_t brightnessToastUntil = 0;
-uint8_t targetEditorCursor = 0;
 uint8_t statusReadCursor = 0;
 
 struct Key { int pin; bool raw, stable; uint32_t changed; };
@@ -155,25 +160,42 @@ uint8_t armedCameraCount() {
   return result;
 }
 
-const char* controlModeName() {
-  switch (controlMode) {
-    case ControlMode::REC: return "REC";
-    case ControlMode::TARGETS: return "TARGETS";
-    case ControlMode::AF_ON: return "AF-ON";
-    case ControlMode::PHOTO: return "PHOTO";
-    case ControlMode::C1: return "C1";
-  }
-  return "?";
+const char* actionButtonLabel() {
+  if (!armedCameraCount()) return "NO TARGETS";
+  return anyArmedRecording() ? "HOLD STOP" : targetCameras == 1 ? "REC" : "REC ARMED";
 }
 
-const char* actionButtonLabel() {
-  if (controlMode == ControlMode::REC) {
-    if (!armedCameraCount()) return "NO TARGETS";
-    return anyArmedRecording() ? "HOLD STOP" : targetCameras == 1 ? "REC" : "REC ARMED";
+String dashboardTargetName() {
+  return dashboardTarget < 0 ? "ALL" : String("C") + (dashboardTarget + 1);
+}
+
+void cycleDashboardTarget() {
+  if (targetCameras <= 1) {
+    dashboardTarget = 0;
+  } else if (dashboardTarget < 0) {
+    dashboardTarget = 0;
+  } else if (dashboardTarget + 1 >= targetCameras) {
+    dashboardTarget = -1;
+  } else {
+    ++dashboardTarget;
   }
-  if (controlMode == ControlMode::TARGETS) return "EDIT";
-  if (controlMode == ControlMode::C1) return "C1";
-  return controlModeName();
+  Serial.printf("TARGET: %s\n", dashboardTargetName().c_str());
+  dirty = true;
+}
+
+void toggleDashboardTarget() {
+  if (targetCameras <= 1) dashboardTarget = 0;
+  if (dashboardTarget < 0) {
+    const bool armAll = armedCameraCount() != targetCameras;
+    for (uint8_t i = 0; i < targetCameras; ++i) cameras[i].armed = armAll;
+    status = armAll ? "ALL ARMED" : "ALL MUTED";
+  } else {
+    Camera& camera = cameras[dashboardTarget];
+    camera.armed = !camera.armed;
+    status = String("C") + (dashboardTarget + 1) + (camera.armed ? " ARMED" : " MUTED");
+  }
+  Serial.printf("TARGET: %s; %u/%u armed\n", status.c_str(), armedCameraCount(), targetCameras);
+  dirty = true;
 }
 
 String cameraName(const Camera& camera) {
@@ -184,6 +206,17 @@ String cameraName(const Camera& camera) {
 String compactName(const String& name, size_t maxLength = 20) {
   if (name.length() <= maxLength) return name;
   return name.substring(0, maxLength - 1) + "~";
+}
+
+void drawFooterLabels(const char* left, const char* right) {
+  tft.fillRect(0, 300, 170, 20, TFT_BLACK);
+  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
+  tft.setTextDatum(BL_DATUM);
+  tft.drawString(left, 5, 313, 2);
+  tft.setTextColor(TFT_CYAN, TFT_BLACK);
+  tft.setTextDatum(BR_DATUM);
+  tft.drawString(right, 165, 313, 2);
+  tft.setTextDatum(TL_DATUM);
 }
 
 void drawCountOptions() {
@@ -206,13 +239,7 @@ void drawCountSelectionScreen() {
   drawCountOptions();
   tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
   tft.drawString("RESTART TO CHANGE", 8, 256, 2);
-  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
-  tft.setTextDatum(BL_DATUM);
-  tft.drawString("NEXT", 5, 313, 2);
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setTextDatum(BR_DATUM);
-  tft.drawString("SELECT", 165, 313, 2);
-  tft.setTextDatum(TL_DATUM);
+  drawFooterLabels("NEXT", "SELECT");
 }
 
 void drawSelectionBody() {
@@ -246,49 +273,7 @@ void drawSelectionScreen() {
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
   tft.drawString(String("ALPHABOOP ") + configuredCameraCount() + "/" + targetCameras, 4, 5, 2);
   drawSelectionBody();
-  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
-  tft.setTextDatum(BL_DATUM);
-  tft.drawString("NEXT", 5, 313, 2);
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setTextDatum(BR_DATUM);
-  tft.drawString("CONNECT", 165, 313, 2);
-  tft.setTextDatum(TL_DATUM);
-}
-
-void drawTargetEditor() {
-  tft.setTextColor(TFT_GREEN, TFT_BLACK);
-  tft.drawString("COMMAND TARGETS", 7, 9, 2);
-  tft.setTextColor(TFT_DARKGREY, TFT_BLACK);
-  tft.drawString("CONNECTED OR NOT", 7, 29, 2);
-
-  for (uint8_t i = 0; i < targetCameras; ++i) {
-    const Camera& camera = cameras[i];
-    const int y = 59 + i * 42;
-    const bool cursor = targetEditorCursor == i;
-    const uint16_t stateColor = camera.ready ? TFT_WHITE : TFT_DARKGREY;
-    tft.drawRoundRect(4, y, 162, 35, 5, cursor ? TFT_GREEN : TFT_DARKGREY);
-    tft.setTextColor(cursor ? TFT_GREEN : TFT_LIGHTGREY, TFT_BLACK);
-    tft.drawString(cursor ? ">" : " ", 9, y + 9, 2);
-    tft.setTextColor(camera.armed ? TFT_ORANGE : TFT_DARKGREY, TFT_BLACK);
-    tft.drawString(camera.armed ? "ON" : "OFF", 24, y + 9, 2);
-    tft.setTextColor(stateColor, TFT_BLACK);
-    tft.drawString(String("C") + (i + 1), 54, y + 9, 2);
-    tft.setTextDatum(TR_DATUM);
-    tft.drawString(compactName(camera.name, 12), 158, y + 9, 2);
-    tft.setTextDatum(TL_DATUM);
-  }
-
-  const int doneY = 59 + targetCameras * 42 + 5;
-  const bool doneSelected = targetEditorCursor == targetCameras;
-  tft.setTextColor(doneSelected ? TFT_GREEN : TFT_LIGHTGREY, TFT_BLACK);
-  tft.drawString(doneSelected ? "> DONE" : "  DONE", 9, doneY, 4);
-  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
-  tft.setTextDatum(BL_DATUM);
-  tft.drawString("NEXT", 5, 313, 2);
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setTextDatum(BR_DATUM);
-  tft.drawString(doneSelected ? "DONE" : "TOGGLE", 165, 313, 2);
-  tft.setTextDatum(TL_DATUM);
+  drawFooterLabels("NEXT", "CONNECT");
 }
 
 void multiRowLayout(uint8_t index, int& y, int& height, uint8_t& timerFont) {
@@ -322,9 +307,11 @@ void drawCameraRow(uint8_t index) {
   uint16_t color = camera.recording ? TFT_RED : camera.ready ? TFT_WHITE : TFT_DARKGREY;
   uint16_t border = camera.recording ? TFT_RED : camera.armed ? TFT_ORANGE : TFT_DARKGREY;
   tft.drawRoundRect(3, y, 164, height, 6, border);
-  tft.fillRect(9, y + 8, 5, 5, camera.armed ? TFT_ORANGE : TFT_DARKGREY);
+  tft.setTextColor(dashboardTarget == (int8_t)index ? TFT_GREEN : TFT_DARKGREY, TFT_BLACK);
+  tft.drawString(dashboardTarget == (int8_t)index ? ">" : " ", 7, y + 7, 2);
+  tft.fillRect(18, y + 8, 5, 5, camera.armed ? TFT_ORANGE : TFT_DARKGREY);
   tft.setTextColor(color, TFT_BLACK);
-  tft.drawString(String("C") + (index + 1), 18, y + 7, 2);
+  tft.drawString(String("C") + (index + 1), 27, y + 7, 2);
   tft.setTextColor(color, TFT_BLACK);
   tft.setTextDatum(TR_DATUM);
   tft.drawString(compactName(cameraName(camera), targetCameras == 2 ? 19 : 16), 159, y + 7, 2);
@@ -388,18 +375,11 @@ void drawSingleRecordState(const Camera& camera) {
 void drawSingleControls() {
   tft.fillRect(0, 230, 170, 33, TFT_BLACK);
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.drawString(String("MODE: ") + controlModeName(), SINGLE_LEFT, 240, 2);
+  tft.drawString(String("TARGET C1: ") + (cameras[0].armed ? "ON" : "OFF"), SINGLE_LEFT, 240, 2);
 }
 
 void drawDashboardFooter() {
-  tft.fillRect(0, 300, 170, 20, TFT_BLACK);
-  tft.setTextColor(TFT_ORANGE, TFT_BLACK);
-  tft.setTextDatum(BL_DATUM);
-  tft.drawString("MODE", 5, 313, 2);
-  tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.setTextDatum(BR_DATUM);
-  tft.drawString(actionButtonLabel(), 165, 313, 2);
-  tft.setTextDatum(TL_DATUM);
+  drawFooterLabels("TARGET", actionButtonLabel());
 }
 
 void drawSingleDashboard() {
@@ -423,7 +403,8 @@ void drawMultiDashboard() {
   tft.setTextDatum(TL_DATUM);
   for (uint8_t i = 0; i < targetCameras; ++i) drawCameraRow(i);
   tft.setTextColor(TFT_CYAN, TFT_BLACK);
-  tft.drawString(String("MODE: ") + controlModeName() + "  " + armedCameraCount() + " ARMED", 8, 265, 2);
+  tft.drawString(String("TARGET: ") + dashboardTargetName() + "  " + armedCameraCount() + "/" +
+                 targetCameras + " ON", 8, 265, 2);
   drawDashboardFooter();
 }
 
@@ -449,7 +430,6 @@ void refreshRecordingDisplay() {
 ScreenView currentScreenView() {
   if (uiState == UiState::SELECT_CAMERA_COUNT) return ScreenView::CAMERA_COUNT;
   if (uiState == UiState::SELECT_CAMERAS) return ScreenView::CAMERA_LIST;
-  if (uiState == UiState::TARGET_EDITOR) return ScreenView::TARGET_EDITOR;
   return targetCameras == 1 ? ScreenView::SINGLE_DASHBOARD : ScreenView::MULTI_DASHBOARD;
 }
 
@@ -468,7 +448,6 @@ void redraw(bool clearScreen = true) {
   renderedView = currentScreenView();
   if (renderedView == ScreenView::CAMERA_COUNT) drawCountSelectionScreen();
   else if (renderedView == ScreenView::CAMERA_LIST) drawSelectionScreen();
-  else if (renderedView == ScreenView::TARGET_EDITOR) drawTargetEditor();
   else if (renderedView == ScreenView::SINGLE_DASHBOARD) drawSingleDashboard();
   else if (renderedView == ScreenView::MULTI_DASHBOARD) drawMultiDashboard();
   drawBrightnessToast();
@@ -489,9 +468,6 @@ void refreshCurrentScreen() {
   } else if (view == ScreenView::CAMERA_LIST) {
     tft.fillRect(0, 20, 170, 250, TFT_BLACK);
     drawSelectionBody();
-  } else if (view == ScreenView::TARGET_EDITOR) {
-    tft.fillRect(0, 50, 170, 250, TFT_BLACK);
-    drawTargetEditor();
   } else if (view == ScreenView::SINGLE_DASHBOARD) {
     const Camera& camera = cameras[0];
     drawSingleRecordState(camera);
@@ -504,7 +480,8 @@ void refreshCurrentScreen() {
     for (uint8_t i = 0; i < targetCameras; ++i) drawCameraRow(i);
     tft.fillRect(0, 260, 170, 24, TFT_BLACK);
     tft.setTextColor(TFT_CYAN, TFT_BLACK);
-    tft.drawString(String("MODE: ") + controlModeName() + "  " + armedCameraCount() + " ARMED", 8, 265, 2);
+    tft.drawString(String("TARGET: ") + dashboardTargetName() + "  " + armedCameraCount() + "/" +
+                   targetCameras + " ON", 8, 265, 2);
     drawDashboardFooter();
   }
   drawBrightnessToast();
@@ -515,6 +492,10 @@ void clearBrightnessToast() {
   // restoring this small patch is enough.  A full dashboard redraw here makes
   // the display visibly twitch just because a message has politely left.
   tft.fillRoundRect(49, 283, 72, 19, 4, TFT_BLACK);
+  if (renderedView == ScreenView::CAMERA_COUNT) drawFooterLabels("NEXT", "SELECT");
+  else if (renderedView == ScreenView::CAMERA_LIST) drawFooterLabels("NEXT", "CONNECT");
+  else if (renderedView == ScreenView::SINGLE_DASHBOARD ||
+           renderedView == ScreenView::MULTI_DASHBOARD) drawDashboardFooter();
 }
 
 void drawPowerOffCountdown(uint8_t seconds) {
@@ -533,6 +514,48 @@ void restoreAfterPowerCountdown() {
   dirty = false;
 }
 
+void drawScaledTitle(TFT_eSprite& destination, TFT_eSprite& source,
+                     int sourceWidth, int sourceHeight, int centerX, int centerY,
+                     uint16_t scalePermille, uint16_t color) {
+  const int width = max(1, (sourceWidth * scalePermille) / 1000);
+  const int height = max(1, (sourceHeight * scalePermille) / 1000);
+  const int left = centerX - width / 2;
+  const int top = centerY - height / 2;
+
+  // Max-pool each source region. Thin bitmap-font strokes remain visible while
+  // the title is still far away instead of vanishing between sampled pixels.
+  for (int y = 0; y < height; ++y) {
+    const int sourceTop = (y * sourceHeight) / height;
+    const int sourceBottom = max(sourceTop + 1, ((y + 1) * sourceHeight + height - 1) / height);
+    for (int x = 0; x < width; ++x) {
+      const int sourceLeft = (x * sourceWidth) / width;
+      const int sourceRight = max(sourceLeft + 1, ((x + 1) * sourceWidth + width - 1) / width);
+      bool ink = false;
+      for (int sy = sourceTop; sy < min(sourceBottom, sourceHeight) && !ink; ++sy) {
+        for (int sx = sourceLeft; sx < min(sourceRight, sourceWidth); ++sx) {
+          if (source.readPixel(sx, sy) != TFT_BLACK) {
+            ink = true;
+            break;
+          }
+        }
+      }
+      if (ink && left + x >= 0 && left + x < 170 && top + y >= 0 && top + y < 320) {
+        destination.drawPixel(left + x, top + y, color);
+      }
+    }
+  }
+}
+
+int cubicPoint(int start, int control1, int control2, int end, int tPermille) {
+  const int64_t t = tPermille;
+  const int64_t inverse = 1000 - t;
+  const int64_t value = (int64_t)start * inverse * inverse * inverse +
+                        3LL * control1 * inverse * inverse * t +
+                        3LL * control2 * inverse * t * t +
+                        (int64_t)end * t * t * t;
+  return value / 1000000000LL;
+}
+
 bool playStartupAnimation(bool requireLeftHold) {
   // A short star-flight ends on the exact title position used by the camera
   // count screen. The next UI can therefore appear without a black transition.
@@ -547,11 +570,28 @@ bool playStartupAnimation(bool requireLeftHold) {
   constexpr int8_t starDx[] = {-12, -9, -6, -3, 3, 6, 9, 12, -11, -7, -4, 4, 7, 11, -10, -5, 5, 10};
   constexpr int8_t starDy[] = {-7, -12, -5, -11, -10, -5, -12, -7, 6, 11, 5, 5, 11, 6, 1, -2, 2, -1};
   constexpr uint8_t starPhase[] = {0, 37, 71, 18, 52, 89, 28, 63, 9, 46, 82, 24, 58, 95, 33, 76, 14, 67};
-  constexpr uint8_t frames = 25;
+  constexpr uint8_t frames = 30;
   constexpr uint16_t frameMs = STARTUP_ANIMATION_MS / frames;
+  TFT_eSprite title(&tft);
+  title.setColorDepth(8);
+  if (!title.createSprite(160, 38)) {
+    frame.deleteSprite();
+    tft.fillScreen(TFT_BLACK);
+    Serial.println("DISPLAY: title sprite allocation failed");
+    return !requireLeftHold || digitalRead(SELECT_BUTTON) == LOW;
+  }
+  title.fillSprite(TFT_BLACK);
+  title.setTextDatum(TL_DATUM);
+  title.setTextColor(TFT_WHITE, TFT_BLACK);
+  title.drawString("ALPHABOOP", 0, 0, 4);
+  const int titleWidth = title.textWidth("ALPHABOOP", 4);
+  const int titleHeight = title.fontHeight(4);
+  const int finalCenterX = 8 + titleWidth / 2;
+  const int finalCenterY = 12 + titleHeight / 2;
 
   for (uint8_t f = 0; f < frames; ++f) {
     if (requireLeftHold && digitalRead(SELECT_BUTTON) != LOW) {
+      title.deleteSprite();
       frame.deleteSprite();
       return false;
     }
@@ -561,7 +601,7 @@ bool playStartupAnimation(bool requireLeftHold) {
     // the title move they thin out until the final frame is already the UI.
     if (f < frames - 1) {
       for (uint8_t i = 0; i < sizeof(starDx); ++i) {
-        if (f >= 16 && (i % 9) < f - 15) continue;
+        if (f >= 21 && (i % 8) < f - 20) continue;
         const int travel = (f * 11 + starPhase[i]) % 120;
         const int radius = 2 + (travel * travel) / 85;
         const int previousRadius = max(0, radius - 7 - travel / 24);
@@ -576,22 +616,30 @@ bool playStartupAnimation(bool requireLeftHold) {
       }
     }
 
-    if (f >= 10 && f < 16) {
-      frame.setTextDatum(MC_DATUM);
-      frame.setTextColor(f < 12 ? TFT_DARKGREY : TFT_WHITE, TFT_BLACK);
-      frame.drawString("ALPHABOOP", 85, 150, 4);
-    } else if (f >= 16) {
-      const int move = f - 16;
-      const int x = 18 - (move * 10) / 8;
-      const int y = 140 - (move * 128) / 8;
-      frame.setTextDatum(TL_DATUM);
-      frame.setTextColor(TFT_WHITE, TFT_BLACK);
-      frame.drawString("ALPHABOOP", x, y, 4);
+    int titleX;
+    int titleY;
+    int titleScale;
+    if (f <= 14) {
+      const int progress = (f * 1000) / 14;
+      const int accelerated = (progress * progress) / 1000;
+      titleX = 85;
+      titleY = 190 - (40 * accelerated) / 1000;
+      titleScale = 180 + (900 * accelerated) / 1000;
+    } else {
+      const int progress = ((f - 14) * 1000) / 15;
+      titleX = cubicPoint(85, 85, 122, finalCenterX, progress);
+      titleY = cubicPoint(150, 137, 62, finalCenterY, progress);
+      titleScale = 1080 - (80 * progress) / 1000 +
+                   (480 * progress * (1000 - progress)) / 1000000;
     }
+    const uint16_t titleColor = titleScale < 360 ? TFT_DARKGREY :
+                                titleScale < 650 ? TFT_LIGHTGREY : TFT_WHITE;
+    drawScaledTitle(frame, title, titleWidth, titleHeight, titleX, titleY, titleScale, titleColor);
 
     frame.pushSprite(0, 0);
     delay(frameMs);
   }
+  title.deleteSprite();
   frame.deleteSprite();
   tft.setTextDatum(TL_DATUM);
   return !requireLeftHold || digitalRead(SELECT_BUTTON) == LOW;
@@ -728,7 +776,10 @@ class ClientEvents : public BLEClientCallbacks {
     camera.shutterActive = false;
     camera.buttonReleasePending = false;
     camera.photoStep = PhotoStep::IDLE;
-    if (connectingSlot == slot_) connectingSlot = -1;
+    if (connectingSlot == slot_) {
+      connectingSlot = -1;
+      connectingStartedAt = 0;
+    }
     status = camera.pairingFailed ? "OPEN CAMERA: PAIRING" : String("C") + (slot_ + 1) + " DISCONNECTED";
     Serial.printf("C%d BLE: disconnected; pairing_failed=%d\n", slot_ + 1, camera.pairingFailed);
     dirty = true;
@@ -815,7 +866,10 @@ bool discoverSonyService(uint8_t index) {
   camera.notifyReadable = camera.notify->canRead();
   camera.ready = true;
   camera.notify->registerForNotify(statusNotify);
-  if (connectingSlot == index) connectingSlot = -1;
+  if (connectingSlot == index) {
+    connectingSlot = -1;
+    connectingStartedAt = 0;
+  }
   status = String("C") + (index + 1) + " ALPHABOOP LINK";
   Serial.printf("C%d SONY: FF01/FF02 ready; FF02 read=%d notify=%d\n", index + 1,
                 camera.notifyReadable, camera.notify->canNotify());
@@ -823,7 +877,7 @@ bool discoverSonyService(uint8_t index) {
   else Serial.printf("C%d FF02: notify-only; waiting for camera truth\n", index + 1);
   if (uiState == UiState::SELECT_CAMERAS && allCamerasLinked()) {
     uiState = UiState::DASHBOARD;
-    controlMode = ControlMode::REC;
+    dashboardTarget = targetCameras == 1 ? 0 : -1;
     Serial.println("UI: initial camera set ready; dashboard locked in");
   }
   dirty = true;
@@ -883,29 +937,6 @@ void startPhotoSequenceArmed() {
   }
 }
 
-void runSelectedAction() {
-  switch (controlMode) {
-    case ControlMode::REC: sendRecordClickArmed(false, "STOP"); break;
-    case ControlMode::TARGETS:
-      uiState = UiState::TARGET_EDITOR;
-      targetEditorCursor = 0;
-      dirty = true;
-      break;
-    case ControlMode::AF_ON: sendMomentaryButtonArmed("AF-ON", 0x15, 0x14); break;
-    case ControlMode::PHOTO: startPhotoSequenceArmed(); break;
-    case ControlMode::C1: sendMomentaryButtonArmed("C1", 0x21, 0x20); break;
-  }
-}
-
-void nextControlMode() {
-  controlMode = controlMode == ControlMode::REC ? (targetCameras > 1 ? ControlMode::TARGETS : ControlMode::AF_ON) :
-                controlMode == ControlMode::TARGETS ? ControlMode::AF_ON :
-                controlMode == ControlMode::AF_ON ? ControlMode::PHOTO :
-                controlMode == ControlMode::PHOTO ? ControlMode::C1 : ControlMode::REC;
-  Serial.printf("MODE: %d\n", (int)controlMode);
-  dirty = true;
-}
-
 int firstFreeSlot() {
   for (uint8_t i = 0; i < targetCameras; ++i) if (!cameras[i].desired) return i;
   return -1;
@@ -944,11 +975,17 @@ void beginManualSelection() {
     camera.name = String("CAMERA ") + (i + 1);
   }
   selected = 0;
+  dashboardTarget = targetCameras == 1 ? 0 : -1;
 }
 
 bool connectDeviceToSlot(uint8_t slot, int deviceIndex) {
   if (connectingSlot >= 0 || deviceIndex < 0 || deviceIndex >= (int)devices.size()) return false;
-  const Device& device = devices[deviceIndex];
+  BLEDevice::getScan()->stop();
+  scanInProgress = false;
+  // The callback is now quiet, so no insertion can invalidate this copy while
+  // BLE begins the connection.
+  if (deviceIndex >= (int)devices.size()) return false;
+  const Device device = devices[deviceIndex];
   if (!device.sony) { status = "SELECT SONY CAMERA"; dirty = true; return false; }
   Camera& camera = cameras[slot];
   camera.name = device.name;
@@ -962,8 +999,7 @@ bool connectDeviceToSlot(uint8_t slot, int deviceIndex) {
   status = String("C") + (slot + 1) + " CONNECTING...";
   dirty = true;
   connectingSlot = slot;
-  BLEDevice::getScan()->stop();
-  scanInProgress = false;
+  connectingStartedAt = millis();
   if (!camera.client) {
     camera.client = BLEDevice::createClient();
     camera.client->setClientCallbacks(new ClientEvents(slot));
@@ -972,6 +1008,7 @@ bool connectDeviceToSlot(uint8_t slot, int deviceIndex) {
   BLEAddress address(device.address.c_str());
   if (!camera.client->connect(address)) {
     connectingSlot = -1;
+    connectingStartedAt = 0;
     camera.transportConnected = false;
     status = "LINK FAILED";
     dirty = true;
@@ -994,8 +1031,28 @@ bool connectSelected() {
   return connectDeviceToSlot(slot, selected);
 }
 
+void processConnectionTimeout() {
+  if (connectingSlot < 0 || !connectingStartedAt ||
+      millis() - connectingStartedAt < CONNECT_TIMEOUT_MS) return;
+  const int slot = connectingSlot;
+  Camera& camera = cameras[slot];
+  connectingSlot = -1;
+  connectingStartedAt = 0;
+  status = String("C") + (slot + 1) + " LINK TIMEOUT";
+  Serial.printf("C%d CONNECT: timed out after %lu ms\n", slot + 1, CONNECT_TIMEOUT_MS);
+  if (camera.client && camera.client->isConnected()) {
+    camera.client->disconnect();
+  } else {
+    camera.transportConnected = false;
+    camera.securityComplete = false;
+    camera.securityOK = false;
+    camera.serviceDiscoveryStarted = false;
+  }
+  dirty = true;
+}
+
 void attemptNextReconnect() {
-  if ((uiState != UiState::DASHBOARD && uiState != UiState::TARGET_EDITOR) || connectingSlot >= 0) return;
+  if (uiState != UiState::DASHBOARD || connectingSlot >= 0) return;
   for (uint8_t i = 0; i < targetCameras; ++i) {
     Camera& camera = cameras[i];
     if (!camera.desired || camera.ready || camera.transportConnected) continue;
@@ -1010,7 +1067,7 @@ void attemptNextReconnect() {
 }
 
 void pollOneReadableStatus() {
-  if (uiState != UiState::DASHBOARD && uiState != UiState::TARGET_EDITOR) return;
+  if (uiState != UiState::DASHBOARD) return;
   for (uint8_t checked = 0; checked < targetCameras; ++checked) {
     const uint8_t index = (statusReadCursor + checked) % targetCameras;
     Camera& camera = cameras[index];
@@ -1107,17 +1164,20 @@ void handleSerialCommand() {
   String input = Serial.readStringUntil('\n');
   input.trim(); input.toUpperCase();
   if (input == "REC") sendRecordClickArmed(!anyArmedRecording(), "SERIAL");
+  else if (input == "START") sendRecordClickArmed(true, "SERIAL START");
+  else if (input == "STOP") sendRecordClickArmed(false, "SERIAL STOP");
   else if (input == "AF") sendMomentaryButtonArmed("AF-ON", 0x15, 0x14);
   else if (input == "PHOTO") startPhotoSequenceArmed();
   else if (input == "C1") sendMomentaryButtonArmed("C1", 0x21, 0x20);
-  else if (input == "MODE") nextControlMode();
+  else if (input == "NEXT") cycleDashboardTarget();
+  else if (input == "TOGGLE") toggleDashboardTarget();
   else if (input == "STATUS") {
     for (uint8_t i = 0; i < targetCameras; ++i) {
       Serial.printf("C%d desired=%d armed=%d ready=%d rec_known=%d rec=%d addr=%s\n",
                     i + 1, cameras[i].desired, cameras[i].armed, cameras[i].ready,
                     cameras[i].recordingKnown, cameras[i].recording, cameras[i].address.c_str());
     }
-  } else Serial.println("SERIAL COMMAND: REC, AF, PHOTO, C1, MODE, STATUS");
+  } else Serial.println("SERIAL COMMAND: START, STOP, REC, NEXT, TOGGLE, AF, PHOTO, C1, STATUS");
 }
 
 void setup() {
@@ -1168,6 +1228,7 @@ void setup() {
   security->setRespEncryptionKey(ESP_BLE_ENC_KEY_MASK | ESP_BLE_ID_KEY_MASK);
   BLEDevice::getScan()->setAdvertisedDeviceCallbacks(new Scanner());
   BLEDevice::getScan()->setActiveScan(true);
+  devices.reserve(32);
 }
 
 void loop() {
@@ -1191,52 +1252,84 @@ void loop() {
     return;
   }
 
-  // LEFT owns navigation and the display/power gesture. A short navigation
-  // event fires only on release, so a hold cannot also change a selection.
+  // LEFT selects/toggles command targets. RIGHT starts/stops REC. Holding both
+  // is the deliberately rarer brightness/power gesture.
   if (selectPressed) {
     selectHeld = true;
     selectLongHandled = false;
-    powerOffCountdownActive = false;
-    powerOffSecondsShown = 0;
     selectPressedAt = millis();
   }
-  if (selectHeld && !selectKey.stable && !selectLongHandled &&
-      millis() - selectPressedAt >= BRIGHTNESS_HOLD_MS) {
-    cycleBrightness();
-    selectLongHandled = true;
-  }
-  if (selectHeld && !selectKey.stable && millis() - selectPressedAt >= POWER_COUNTDOWN_START_MS) {
-    const uint32_t heldFor = millis() - selectPressedAt;
-    if (heldFor >= POWER_OFF_HOLD_MS) enterDeepSleep();
-    const uint8_t seconds = 2 - ((heldFor - POWER_COUNTDOWN_START_MS) / 1000);
-    if (!powerOffCountdownActive) {
-      powerOffCountdownActive = true;
-      brightnessToastUntil = 0;
-      clearBrightnessToast();
-    }
-    if (seconds != powerOffSecondsShown) {
-      powerOffSecondsShown = seconds;
-      drawPowerOffCountdown(seconds);
-    }
-  }
-  if (selectHeld && selectKey.stable) {
-    if (!selectLongHandled) selectShortReleased = true;
-    if (powerOffCountdownActive) restoreAfterPowerCountdown();
-    powerOffCountdownActive = false;
-    powerOffSecondsShown = 0;
-    selectHeld = false;
-  }
-
-  // RIGHT owns confirmation and camera actions. REC uses the duration; other
-  // actions are deliberately dispatched on release.
   if (actionPressed) {
     actionHeld = true;
     actionLongHandled = false;
     actionPressedAt = millis();
   }
-  if (actionHeld && actionKey.stable) {
-    if (!actionLongHandled) actionShortReleased = true;
-    actionHeld = false;
+
+  if (suppressButtonsUntilReleased) {
+    if (selectKey.stable && actionKey.stable) {
+      suppressButtonsUntilReleased = false;
+      selectHeld = false;
+      actionHeld = false;
+    }
+  } else if (!powerChordActive && !selectKey.stable && !actionKey.stable &&
+             !selectLongHandled && !actionLongHandled) {
+    powerChordActive = true;
+    powerChordBrightnessHandled = false;
+    powerChordStartedAt = millis();
+    powerOffCountdownActive = false;
+    powerOffSecondsShown = 0;
+    Serial.println("BUTTONS: power chord");
+  }
+
+  if (powerChordActive) {
+    const uint32_t heldFor = millis() - powerChordStartedAt;
+    if (!powerChordBrightnessHandled && heldFor >= BRIGHTNESS_HOLD_MS) {
+      cycleBrightness();
+      powerChordBrightnessHandled = true;
+    }
+    if (heldFor >= POWER_COUNTDOWN_START_MS) {
+      if (heldFor >= POWER_OFF_HOLD_MS) enterDeepSleep();
+      const uint8_t seconds = 2 - ((heldFor - POWER_COUNTDOWN_START_MS) / 1000);
+      if (!powerOffCountdownActive) {
+        powerOffCountdownActive = true;
+        brightnessToastUntil = 0;
+        clearBrightnessToast();
+      }
+      if (seconds != powerOffSecondsShown) {
+        powerOffSecondsShown = seconds;
+        drawPowerOffCountdown(seconds);
+      }
+    }
+    if (selectKey.stable || actionKey.stable) {
+      if (powerOffCountdownActive) restoreAfterPowerCountdown();
+      powerChordActive = false;
+      powerOffCountdownActive = false;
+      powerOffSecondsShown = 0;
+      selectHeld = false;
+      actionHeld = false;
+      selectLongHandled = true;
+      actionLongHandled = true;
+      suppressButtonsUntilReleased = true;
+    }
+  } else if (!suppressButtonsUntilReleased) {
+    if (selectHeld && !selectKey.stable && !selectLongHandled &&
+        millis() - selectPressedAt >= TARGET_TOGGLE_HOLD_MS) {
+      if (uiState == UiState::DASHBOARD) toggleDashboardTarget();
+      selectLongHandled = true;
+    }
+    if (actionHeld && !actionKey.stable && !actionLongHandled &&
+        millis() - actionPressedAt >= STOP_HOLD_MS) {
+      if (uiState == UiState::DASHBOARD) sendRecordClickArmed(false, "HOLD STOP");
+      actionLongHandled = true;
+    }
+    if (selectHeld && selectKey.stable) {
+      if (!selectLongHandled) selectShortReleased = true;
+      selectHeld = false;
+    }
+    if (actionHeld && actionKey.stable) {
+      if (!actionLongHandled) actionShortReleased = true;
+      actionHeld = false;
+    }
   }
 
   if (powerOffCountdownActive) {
@@ -1269,6 +1362,7 @@ void loop() {
     return;
   }
 
+  processConnectionTimeout();
   for (uint8_t i = 0; i < targetCameras; ++i) {
     Camera& camera = cameras[i];
     if (camera.transportConnected && camera.securityComplete && camera.securityOK && !camera.ready && !camera.serviceDiscoveryStarted) {
@@ -1286,35 +1380,9 @@ void loop() {
       dirty = true;
     }
     if (actionShortReleased) connectSelected();
-  } else if (uiState == UiState::TARGET_EDITOR) {
-    if (selectShortReleased) {
-      targetEditorCursor = (targetEditorCursor + 1) % (targetCameras + 1);
-      dirty = true;
-    }
-    if (actionShortReleased) {
-      if (targetEditorCursor < targetCameras) {
-        Camera& camera = cameras[targetEditorCursor];
-        camera.armed = !camera.armed;
-        status = String("C") + (targetEditorCursor + 1) + (camera.armed ? " ARMED" : " MUTED");
-        Serial.printf("TARGETS: C%d %s\n", targetEditorCursor + 1, camera.armed ? "ARMED" : "MUTED");
-      } else {
-        uiState = UiState::DASHBOARD;
-        controlMode = ControlMode::REC;
-        Serial.printf("TARGETS: done; %u/%u armed\n", armedCameraCount(), targetCameras);
-      }
-      dirty = true;
-    }
   } else if (uiState == UiState::DASHBOARD) {
-    if (selectShortReleased) nextControlMode();
-    if (controlMode == ControlMode::REC && actionHeld && !actionKey.stable &&
-        !actionLongHandled && millis() - actionPressedAt >= STOP_HOLD_MS) {
-      sendRecordClickArmed(false, "HOLD STOP");
-      actionLongHandled = true;
-    }
-    if (actionShortReleased) {
-      if (controlMode == ControlMode::REC) sendRecordClickArmed(true, "TAP START");
-      else runSelectedAction();
-    }
+    if (selectShortReleased) cycleDashboardTarget();
+    if (actionShortReleased) sendRecordClickArmed(true, "TAP START");
   }
   processCameraTimers();
   if (anyRecording() && millis() - lastTimer > 1000) {

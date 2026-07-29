@@ -12,14 +12,12 @@ The labels follow the buttons' positions on the front of the T-Display-S3.
 | --- | --- | --- |
 | Camera count | Next option | Select |
 | Camera discovery | Next device | Connect/select |
-| Dashboard | Next control mode | Run selected action |
-| REC mode | Next control mode | Tap to start armed cameras; hold to stop armed cameras |
-| Any powered-on screen | Hold: DIM, then power-off countdown | Context action |
+| Dashboard | Tap: next target; hold: toggle target | Tap: REC start; hold: REC stop |
+| Any powered-on screen | Hold both: DIM, then power-off countdown | Hold both: same chord |
 | Deep sleep | Hold through the one-second animation to wake | No action |
 
-The power gesture moves with the navigation role to the left button. This keeps
-the right button unambiguously responsible for actions, including the REC
-tap/hold distinction.
+Brightness and power require both buttons, so neither production control shares
+a long-press threshold with power.
 
 ## Selecting command targets
 
@@ -31,12 +29,11 @@ All configured cameras remain visible. `armed` is independent of `connected`:
   again after reconnecting;
 - unarmed + disconnected: remains visible and quiet.
 
-For two to four camera slots, `TARGETS` appears in the ordinary mode cycle:
+Target selection stays on the dashboard:
 
-1. Left cycles to `TARGETS`.
-2. Right opens the target editor.
-3. Left cycles through C1…Cn and `DONE`.
-4. Right toggles the highlighted camera, or confirms `DONE`.
+1. Tap left to cycle `ALL → C1 → C2 → C3 → C4 → ALL`.
+2. Hold left to toggle the highlighted camera.
+3. Holding on `ALL` arms all when any are off, or mutes all when all are on.
 
 Zero armed cameras is allowed. An action then reports `NO TARGETS` and sends
 nothing. The default after camera selection is all cameras armed.
@@ -105,14 +102,14 @@ Run this before merging the branch into the stable release:
 1. Cold boot and deep-sleep wake show the same animation; an early release
    during wake returns to sleep.
 2. On the count and discovery screens, left moves and right confirms.
-3. Connect two or more cameras and use `TARGETS` to arm only C1, then C1+C3,
-   then none, then all.
-4. Verify REC start/stop and C1 are sent only to armed slots.
+3. Connect two or more cameras. On the dashboard, tap left to select and hold
+   left to create C1-only, C1+C3, none, and all target sets.
+4. Verify right tap/hold starts and stops only armed slots.
 5. Turn off one camera while another is recording. The dashboard and remaining
    controls must stay alive; the lost slot must say `DISCONNECTED`.
 6. Turn that camera back on. It must reconnect into its original slot without
    changing its armed state.
 7. Connect Alphaboop while a camera is already recording. Record whether FF02
    provides a snapshot, is readable, or remains unknown; keep the serial log.
-8. Hold left through DIM and cancel the power countdown, then complete it.
-   Right must never change brightness.
+8. Hold both through DIM and cancel the power countdown by releasing either
+   button, then complete it. Neither individual button may change brightness.

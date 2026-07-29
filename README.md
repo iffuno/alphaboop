@@ -22,20 +22,23 @@ Alphaboop runs on a [LILYGO T-Display-S3](https://www.lilygo.cc/products/t-displ
 - Lets you arm any subset of a two-to-four-camera group. Connected cameras stay
   visible even when they are not receiving commands.
 - Provides a two-button interface:
-  - **left**: short press selects the next item/mode; hold for 0.5 s cycles display brightness `100% → 50% → MIN`; at 1.5 s the full-screen power countdown begins;
-  - **right**: confirm or run the selected action; in REC, tap starts the armed cameras and a hold stops the armed cameras.
+  - **left**: tap cycles `ALL → C1 → C2 → C3 → C4`; hold toggles the selected target;
+  - **right**: tap starts armed cameras; hold stops armed cameras;
+  - **both together**: hold for 0.5 s to cycle display brightness `100% → 50% → MIN`; keep holding for the power-off countdown.
 - Shows a large single-camera dashboard or dedicated layouts for two, three, and four cameras.
-- Hold the **left** button for 3.5 seconds to sleep. It dims at 0.5 seconds, then uses a full-screen green `POWER OFF 2 → 1`; releasing it cancels. To wake, hold the **left** button through the one-second star-flight animation. Cold boot gets the same production. Reset is still reset. It has paperwork.
+- Hold **both** buttons for 3.5 seconds to sleep. Brightness changes at 0.5 seconds, then a full-screen green `POWER OFF 2 → 1` appears; releasing either button cancels. To wake, hold the **left** button through the one-second star-flight animation. Cold boot gets the same production. Reset is still reset. It has paperwork.
 
 The camera remains the authority. It has earned this privilege.
 
 ## Choosing command targets
 
-For two to four cameras, cycle to `TARGETS`, then press the right button:
+Targets are edited directly on the dashboard:
 
-1. Left moves through C1…Cn and `DONE`.
-2. Right toggles the highlighted camera `ON`/`OFF`.
-3. Select `DONE` and press right to return to REC.
+1. Tap left to move through `ALL`, C1…Cn.
+2. Hold left to toggle that camera.
+3. On `ALL`, holding left arms every camera if any are off, or mutes all if all
+   are already armed.
+4. Tap or hold right for REC start/stop without leaving the dashboard.
 
 An armed camera keeps that setting through a temporary disconnect. Zero
 targets is valid and sends nothing. Sometimes every camera deserves a quiet
@@ -95,7 +98,8 @@ The helper defaults to `/dev/cu.usbmodem2101`. Computers contain variety. Adjust
 
 ## Remote controls
 
-Alphaboop uses Sony's BLE Remote Control service:
+Alphaboop's front-panel UI deliberately exposes REC only. The underlying Sony
+BLE Remote Control service also contains these commands for diagnostics:
 
 | Control | Action |
 | --- | --- |
@@ -133,6 +137,7 @@ sony-tally/
   include/TFTSetup.h       T-Display-S3 display pin configuration
   docs/ble-capabilities.md verified BLE findings and command map
   docs/control-design-v2.md two-button and reconnect behaviour contract
+  docs/revision-2026-07-29.md regression review and remaining hardware tests
   docs/wifi-feasibility.md Wi-Fi research and boundaries
   tools/                   serial diagnostics
 work/SonyBleProbe.swift    macOS BLE probe; read-only by default
