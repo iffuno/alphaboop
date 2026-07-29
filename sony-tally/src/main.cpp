@@ -17,7 +17,7 @@ constexpr uint32_t STOP_HOLD_MS = 700;
 constexpr uint32_t BRIGHTNESS_HOLD_MS = 500;
 constexpr uint32_t POWER_COUNTDOWN_START_MS = 1500;
 constexpr uint32_t POWER_OFF_HOLD_MS = 3500;
-constexpr uint32_t WAKE_CONFIRM_HOLD_MS = 2000;
+constexpr uint32_t STARTUP_ANIMATION_MS = 1050;
 constexpr uint32_t RECONNECT_COOLDOWN_MS = 5000;
 constexpr uint32_t STATUS_READ_INTERVAL_MS = 5000;
 // The T-Display-S3's backlight driver is not PWM: it changes between its
@@ -462,8 +462,8 @@ void drawBrightnessToast() {
   tft.setTextDatum(TL_DATUM);
 }
 
-void redraw() {
-  tft.fillScreen(TFT_BLACK);
+void redraw(bool clearScreen = true) {
+  if (clearScreen) tft.fillScreen(TFT_BLACK);
   tft.setTextDatum(TL_DATUM);
   renderedView = currentScreenView();
   if (renderedView == ScreenView::CAMERA_COUNT) drawCountSelectionScreen();
@@ -534,19 +534,21 @@ void restoreAfterPowerCountdown() {
 }
 
 bool playStartupAnimation(bool requireLeftHold) {
-  // Cold boot and wake get the same small 8-bit production. Rendering into a
-  // sprite keeps the TFT from showing the black clear between frames.
+  // A short star-flight ends on the exact title position used by the camera
+  // count screen. The next UI can therefore appear without a black transition.
   TFT_eSprite frame(&tft);
   frame.setColorDepth(8);
   if (!frame.createSprite(170, 320)) {
     Serial.println("DISPLAY: startup sprite allocation failed");
+    tft.fillScreen(TFT_BLACK);
     return !requireLeftHold || digitalRead(SELECT_BUTTON) == LOW;
   }
 
-  constexpr uint8_t starX[] = {8, 27, 49, 73, 97, 121, 148, 161, 18, 62, 112, 139};
-  constexpr uint8_t starY[] = {18, 61, 107, 34, 82, 15, 119, 52, 151, 137, 174, 202};
-  constexpr uint8_t frames = 40;
-  constexpr uint16_t frameMs = WAKE_CONFIRM_HOLD_MS / frames;
+  constexpr int8_t starDx[] = {-12, -9, -6, -3, 3, 6, 9, 12, -11, -7, -4, 4, 7, 11, -10, -5, 5, 10};
+  constexpr int8_t starDy[] = {-7, -12, -5, -11, -10, -5, -12, -7, 6, 11, 5, 5, 11, 6, 1, -2, 2, -1};
+  constexpr uint8_t starPhase[] = {0, 37, 71, 18, 52, 89, 28, 63, 9, 46, 82, 24, 58, 95, 33, 76, 14, 67};
+  constexpr uint8_t frames = 25;
+  constexpr uint16_t frameMs = STARTUP_ANIMATION_MS / frames;
 
   for (uint8_t f = 0; f < frames; ++f) {
     if (requireLeftHold && digitalRead(SELECT_BUTTON) != LOW) {
@@ -555,44 +557,36 @@ bool playStartupAnimation(bool requireLeftHold) {
     }
     frame.fillSprite(TFT_BLACK);
 
-    // A sparse star field, because even boot screens need somewhere to work.
-    for (uint8_t i = 0; i < sizeof(starX); ++i) {
-      const int y = (starY[i] + f * (1 + i % 3) * 2) % 250;
-      const uint16_t color = (i + f) % 5 == 0 ? TFT_ORANGE :
-                             (i + f) % 2 == 0 ? TFT_CYAN : TFT_DARKGREY;
-      frame.fillRect(starX[i], y, (i % 4 == 0) ? 3 : 2, (i % 4 == 0) ? 3 : 2, color);
+    // Points accelerate away from the centre and become short streaks. During
+    // the title move they thin out until the final frame is already the UI.
+    if (f < frames - 1) {
+      for (uint8_t i = 0; i < sizeof(starDx); ++i) {
+        if (f >= 16 && (i % 9) < f - 15) continue;
+        const int travel = (f * 11 + starPhase[i]) % 120;
+        const int radius = 2 + (travel * travel) / 85;
+        const int previousRadius = max(0, radius - 7 - travel / 24);
+        const int x = 85 + (starDx[i] * radius) / 12;
+        const int y = 150 + (starDy[i] * radius) / 12;
+        const int oldX = 85 + (starDx[i] * previousRadius) / 12;
+        const int oldY = 150 + (starDy[i] * previousRadius) / 12;
+        if (x < 0 || x >= 170 || y < 0 || y >= 320) continue;
+        const uint16_t color = i % 7 == 0 ? TFT_ORANGE : i % 3 == 0 ? TFT_CYAN : TFT_WHITE;
+        frame.drawLine(oldX, oldY, x, y, color);
+        if (travel > 75) frame.fillRect(x, y, 2, 2, color);
+      }
     }
 
-    if (f < 28) {
-      const int assembled = min((int)f, 14);
-      const int left = 27 + (14 - assembled) * 3;
-      const int right = 143 - (14 - assembled) * 3;
-      if (left < right) {
-        frame.drawRoundRect(left, 112, right - left, 73, 4, TFT_LIGHTGREY);
-        frame.fillRect(left + 10, 101, min(43, max(0, assembled * 4)), 12, TFT_LIGHTGREY);
-        frame.fillRect(right - 24, 103, min(16, max(0, assembled * 2)), 8, TFT_ORANGE);
-      }
-      if (f >= 7) {
-        const int radius = min(29, 5 + (f - 7) * 2);
-        frame.drawCircle(85, 149, radius, TFT_CYAN);
-        if (radius > 12) frame.drawCircle(85, 149, radius - 9, TFT_LIGHTGREY);
-      }
-      if (f >= 18) {
-        const int pulse = 7 + abs(22 - f) * 3;
-        frame.drawCircle(85, 149, min(pulse, 36), TFT_ORANGE);
-        frame.fillCircle(85, 149, 4, TFT_ORANGE);
-      }
+    if (f >= 10 && f < 16) {
       frame.setTextDatum(MC_DATUM);
-      frame.setTextColor(TFT_DARKGREY, TFT_BLACK);
-      frame.drawString("INITIALISING REALITY", 85, 234, 2);
-    } else {
-      const uint8_t reveal = min((int)9, 1 + (f - 28));
-      frame.setTextDatum(MC_DATUM);
+      frame.setTextColor(f < 12 ? TFT_DARKGREY : TFT_WHITE, TFT_BLACK);
+      frame.drawString("ALPHABOOP", 85, 150, 4);
+    } else if (f >= 16) {
+      const int move = f - 16;
+      const int x = 18 - (move * 10) / 8;
+      const int y = 140 - (move * 128) / 8;
+      frame.setTextDatum(TL_DATUM);
       frame.setTextColor(TFT_WHITE, TFT_BLACK);
-      frame.drawString(String("ALPHABOOP").substring(0, reveal), 85, 138, 4);
-      frame.setTextColor(TFT_ORANGE, TFT_BLACK);
-      if (f >= 34) frame.drawString("by @iffun", 85, 172, 2);
-      frame.drawFastHLine(35, 199, min(100, (f - 28) * 10), TFT_GREEN);
+      frame.drawString("ALPHABOOP", x, y, 4);
     }
 
     frame.pushSprite(0, 0);
@@ -1132,7 +1126,7 @@ void setup() {
   esp_log_level_set("*", ESP_LOG_DEBUG);
   Serial.println("\n=== ALPHABOOP MULTI-CAMERA BOOT (SELECT 1-4) ===");
   const bool wokeFromLeftButton = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0;
-  if (wokeFromLeftButton) Serial.println("POWER: left-button wake detected; running two-second confirmation animation");
+  if (wokeFromLeftButton) Serial.println("POWER: left-button wake detected; running one-second confirmation animation");
   // Keep the original namespace so existing camera pairings survive the rename.
   preferences.begin("sony-tally", false);
   // Migrate the first successful single-camera build to C1 automatically.
@@ -1156,14 +1150,14 @@ void setup() {
   applyBrightness(false);
   if (wokeFromLeftButton) {
     if (!playStartupAnimation(true)) {
-      Serial.println("POWER: wake cancelled before two seconds");
+      Serial.println("POWER: wake cancelled before animation completed");
       enterDeepSleep();
     }
     Serial.println("POWER: wake confirmed");
   } else {
     playStartupAnimation(false);
   }
-  redraw(); dirty = false;
+  redraw(false); dirty = false;
   BLEDevice::init("Alphaboop");
   BLEDevice::setEncryptionLevel(ESP_BLE_SEC_ENCRYPT);
   BLEDevice::setSecurityCallbacks(new Security());

@@ -15,7 +15,7 @@ The labels follow the buttons' positions on the front of the T-Display-S3.
 | Dashboard | Next control mode | Run selected action |
 | REC mode | Next control mode | Tap to start armed cameras; hold to stop armed cameras |
 | Any powered-on screen | Hold: DIM, then power-off countdown | Context action |
-| Deep sleep | Hold for two seconds to wake | No action |
+| Deep sleep | Hold through the one-second animation to wake | No action |
 
 The power gesture moves with the navigation role to the left button. This keeps
 the right button unambiguously responsible for actions, including the REC
@@ -85,13 +85,13 @@ The UI must never imply that a locally counted timer is camera timecode.
 
 ## Unified startup animation
 
-Cold boot and deep-sleep wake use the same two-second, code-rendered 8-bit
+Cold boot and deep-sleep wake use the same one-second, code-rendered 8-bit
 sequence:
 
-1. a limited-palette star field wakes up;
-2. a pixel camera assembles in the centre;
-3. the lens receives one restrained orange “boop” pulse;
-4. the pixels resolve into `ALPHABOOP` and `by @iffun`.
+1. stars accelerate from the centre into short perspective streaks;
+2. the flight arrives at `ALPHABOOP`;
+3. the title moves into the exact header position of the next screen;
+4. the remaining UI draws without clearing that final frame.
 
 Deep-sleep wake requires the left button to remain held for the whole
 animation. Cold boot plays the same sequence without the hold requirement.
