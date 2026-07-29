@@ -12,12 +12,13 @@ The labels follow the buttons' positions on the front of the T-Display-S3.
 | --- | --- | --- |
 | Camera count | Next option | Select |
 | Camera discovery | Next device | Connect/select |
-| Dashboard | Tap: next target; hold: toggle target | Tap: REC start; hold: REC stop |
-| Any powered-on screen | Hold both: DIM, then power-off countdown | Hold both: same chord |
+| Dashboard | Tap: next target; medium hold: toggle target; long hold: DIM/power | Tap: REC start; hold: REC stop |
+| Any powered-on screen | At 1.2 s: DIM; at 2 s: power-off countdown; at 4 s: sleep | REC only on dashboard |
 | Deep sleep | Hold through the one-second animation to wake | No action |
 
-Brightness and power require both buttons, so neither production control shares
-a long-press threshold with power.
+The left-button timeline deliberately has separate windows: a tap is shorter
+than 0.65 seconds, target toggle happens on release between 0.65 and 1.2
+seconds, and reaching 1.2 seconds enters the device-level DIM/power path.
 
 ## Selecting command targets
 
@@ -32,7 +33,8 @@ All configured cameras remain visible. `armed` is independent of `connected`:
 Target selection stays on the dashboard:
 
 1. Tap left to cycle `ALL → C1 → C2 → C3 → C4 → ALL`.
-2. Hold left to toggle the highlighted camera.
+2. Hold left for roughly 0.65–1.2 seconds, then release, to toggle the
+   highlighted camera.
 3. Holding on `ALL` arms all when any are off, or mutes all when all are on.
 
 Zero armed cameras is allowed. An action then reports `NO TARGETS` and sends
@@ -86,8 +88,9 @@ Cold boot and deep-sleep wake use the same one-second, code-rendered 8-bit
 sequence:
 
 1. stars accelerate from the centre into short perspective streaks;
-2. the flight arrives at `ALPHABOOP`;
-3. the title moves into the exact header position of the next screen;
+2. the small title approaches on the fixed vertical centre line;
+3. without stopping or changing X, the title flies upward into the exact
+   header position of the next screen;
 4. the remaining UI draws without clearing that final frame.
 
 Deep-sleep wake requires the left button to remain held for the whole
@@ -111,5 +114,5 @@ Run this before merging the branch into the stable release:
    changing its armed state.
 7. Connect Alphaboop while a camera is already recording. Record whether FF02
    provides a snapshot, is readable, or remains unknown; keep the serial log.
-8. Hold both through DIM and cancel the power countdown by releasing either
-   button, then complete it. Neither individual button may change brightness.
+8. Hold left through DIM and cancel the power countdown by releasing it, then
+   complete the four-second hold and wake again with left.

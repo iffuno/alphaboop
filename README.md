@@ -24,9 +24,9 @@ Alphaboop runs on a [LILYGO T-Display-S3](https://www.lilygo.cc/products/t-displ
 - Provides a two-button interface:
   - **left**: tap cycles `ALL → C1 → C2 → C3 → C4`; hold toggles the selected target;
   - **right**: tap starts armed cameras; hold stops armed cameras;
-  - **both together**: hold for 0.5 s to cycle display brightness `100% → 50% → MIN`; keep holding for the power-off countdown.
+  - **left, held longer**: at 1.2 s cycles display brightness `100% → 50% → MIN`; at 2 s starts the power-off countdown.
 - Shows a large single-camera dashboard or dedicated layouts for two, three, and four cameras.
-- Hold **both** buttons for 3.5 seconds to sleep. Brightness changes at 0.5 seconds, then a full-screen green `POWER OFF 2 → 1` appears; releasing either button cancels. To wake, hold the **left** button through the one-second star-flight animation. Cold boot gets the same production. Reset is still reset. It has paperwork.
+- Hold the **left** button for 4 seconds to sleep. Brightness changes at 1.2 seconds, then a full-screen green `POWER OFF 2 → 1` appears after 2 seconds; releasing the button cancels. To wake, hold the **left** button through the one-second star-flight animation. Cold boot gets the same production. Reset is still reset. It has paperwork.
 
 The camera remains the authority. It has earned this privilege.
 
@@ -35,7 +35,7 @@ The camera remains the authority. It has earned this privilege.
 Targets are edited directly on the dashboard:
 
 1. Tap left to move through `ALL`, C1…Cn.
-2. Hold left to toggle that camera.
+2. Hold left for roughly 0.65–1.2 seconds, then release, to toggle that camera.
 3. On `ALL`, holding left arms every camera if any are off, or mutes all if all
    are already armed.
 4. Tap or hold right for REC start/stop without leaving the dashboard.

@@ -15,9 +15,9 @@ constexpr int SINGLE_LEFT = 6;
 constexpr uint8_t MAX_CAMERAS = 4;
 constexpr uint32_t STOP_HOLD_MS = 700;
 constexpr uint32_t TARGET_TOGGLE_HOLD_MS = 650;
-constexpr uint32_t BRIGHTNESS_HOLD_MS = 500;
-constexpr uint32_t POWER_COUNTDOWN_START_MS = 1500;
-constexpr uint32_t POWER_OFF_HOLD_MS = 3500;
+constexpr uint32_t BRIGHTNESS_HOLD_MS = 1200;
+constexpr uint32_t POWER_COUNTDOWN_START_MS = 2000;
+constexpr uint32_t POWER_OFF_HOLD_MS = 4000;
 constexpr uint32_t STARTUP_ANIMATION_MS = 1050;
 constexpr uint32_t RECONNECT_COOLDOWN_MS = 5000;
 constexpr uint32_t STATUS_READ_INTERVAL_MS = 5000;
@@ -103,10 +103,6 @@ bool actionHeld = false, actionLongHandled = false;
 uint32_t actionPressedAt = 0;
 bool selectHeld = false, selectLongHandled = false;
 uint32_t selectPressedAt = 0;
-bool powerChordActive = false;
-bool powerChordBrightnessHandled = false;
-bool suppressButtonsUntilReleased = false;
-uint32_t powerChordStartedAt = 0;
 bool powerOffCountdownActive = false;
 uint8_t powerOffSecondsShown = 0;
 bool inputsArmed = false;
@@ -231,7 +227,9 @@ void drawCountOptions() {
 
 void drawCountSelectionScreen() {
   tft.setTextColor(TFT_WHITE, TFT_BLACK);
-  tft.drawString("ALPHABOOP", 8, 12, 4);
+  tft.setTextDatum(TC_DATUM);
+  tft.drawString("ALPHABOOP", 85, 12, 4);
+  tft.setTextDatum(TL_DATUM);
   tft.setTextColor(TFT_ORANGE, TFT_BLACK);
   tft.drawString("by @iffun", 8, 42, 2);
   tft.setTextColor(TFT_LIGHTGREY, TFT_BLACK);
@@ -546,16 +544,6 @@ void drawScaledTitle(TFT_eSprite& destination, TFT_eSprite& source,
   }
 }
 
-int cubicPoint(int start, int control1, int control2, int end, int tPermille) {
-  const int64_t t = tPermille;
-  const int64_t inverse = 1000 - t;
-  const int64_t value = (int64_t)start * inverse * inverse * inverse +
-                        3LL * control1 * inverse * inverse * t +
-                        3LL * control2 * inverse * t * t +
-                        (int64_t)end * t * t * t;
-  return value / 1000000000LL;
-}
-
 bool playStartupAnimation(bool requireLeftHold) {
   // A short star-flight ends on the exact title position used by the camera
   // count screen. The next UI can therefore appear without a black transition.
@@ -586,7 +574,6 @@ bool playStartupAnimation(bool requireLeftHold) {
   title.drawString("ALPHABOOP", 0, 0, 4);
   const int titleWidth = title.textWidth("ALPHABOOP", 4);
   const int titleHeight = title.fontHeight(4);
-  const int finalCenterX = 8 + titleWidth / 2;
   const int finalCenterY = 12 + titleHeight / 2;
 
   for (uint8_t f = 0; f < frames; ++f) {
@@ -616,21 +603,20 @@ bool playStartupAnimation(bool requireLeftHold) {
       }
     }
 
-    int titleX;
-    int titleY;
+    // One uninterrupted vertical fly-by. X stays on the screen centre for
+    // every frame: the title approaches from far away, reaches full size near
+    // the middle, then keeps travelling upward into its final header position.
+    const int progress = (f * 1000) / (frames - 1);
+    const int titleX = 85;
+    const int titleY = 205 -
+        ((205 - finalCenterY) * progress * progress) / 1000000;
     int titleScale;
-    if (f <= 14) {
-      const int progress = (f * 1000) / 14;
-      const int accelerated = (progress * progress) / 1000;
-      titleX = 85;
-      titleY = 190 - (40 * accelerated) / 1000;
-      titleScale = 180 + (900 * accelerated) / 1000;
+    if (progress <= 550) {
+      const int approach = (progress * 1000) / 550;
+      titleScale = 180 + (940 * approach * approach) / 1000000;
     } else {
-      const int progress = ((f - 14) * 1000) / 15;
-      titleX = cubicPoint(85, 85, 122, finalCenterX, progress);
-      titleY = cubicPoint(150, 137, 62, finalCenterY, progress);
-      titleScale = 1080 - (80 * progress) / 1000 +
-                   (480 * progress * (1000 - progress)) / 1000000;
+      const int settle = ((progress - 550) * 1000) / 450;
+      titleScale = 1120 - (120 * settle) / 1000;
     }
     const uint16_t titleColor = titleScale < 360 ? TFT_DARKGREY :
                                 titleScale < 650 ? TFT_LIGHTGREY : TFT_WHITE;
@@ -1252,12 +1238,15 @@ void loop() {
     return;
   }
 
-  // LEFT selects/toggles command targets. RIGHT starts/stops REC. Holding both
-  // is the deliberately rarer brightness/power gesture.
+  // LEFT owns navigation and the device-level hold timeline. RIGHT owns REC.
+  // Keeping power on one button makes the controls usable without discovering
+  // a secret handshake between two pieces of orange plastic.
   if (selectPressed) {
     selectHeld = true;
     selectLongHandled = false;
     selectPressedAt = millis();
+    powerOffCountdownActive = false;
+    powerOffSecondsShown = 0;
   }
   if (actionPressed) {
     actionHeld = true;
@@ -1265,27 +1254,11 @@ void loop() {
     actionPressedAt = millis();
   }
 
-  if (suppressButtonsUntilReleased) {
-    if (selectKey.stable && actionKey.stable) {
-      suppressButtonsUntilReleased = false;
-      selectHeld = false;
-      actionHeld = false;
-    }
-  } else if (!powerChordActive && !selectKey.stable && !actionKey.stable &&
-             !selectLongHandled && !actionLongHandled) {
-    powerChordActive = true;
-    powerChordBrightnessHandled = false;
-    powerChordStartedAt = millis();
-    powerOffCountdownActive = false;
-    powerOffSecondsShown = 0;
-    Serial.println("BUTTONS: power chord");
-  }
-
-  if (powerChordActive) {
-    const uint32_t heldFor = millis() - powerChordStartedAt;
-    if (!powerChordBrightnessHandled && heldFor >= BRIGHTNESS_HOLD_MS) {
+  if (selectHeld && !selectKey.stable) {
+    const uint32_t heldFor = millis() - selectPressedAt;
+    if (!selectLongHandled && heldFor >= BRIGHTNESS_HOLD_MS) {
       cycleBrightness();
-      powerChordBrightnessHandled = true;
+      selectLongHandled = true;
     }
     if (heldFor >= POWER_COUNTDOWN_START_MS) {
       if (heldFor >= POWER_OFF_HOLD_MS) enterDeepSleep();
@@ -1300,36 +1273,29 @@ void loop() {
         drawPowerOffCountdown(seconds);
       }
     }
-    if (selectKey.stable || actionKey.stable) {
-      if (powerOffCountdownActive) restoreAfterPowerCountdown();
-      powerChordActive = false;
-      powerOffCountdownActive = false;
-      powerOffSecondsShown = 0;
-      selectHeld = false;
-      actionHeld = false;
-      selectLongHandled = true;
-      actionLongHandled = true;
-      suppressButtonsUntilReleased = true;
+  }
+  if (actionHeld && !actionKey.stable && !actionLongHandled &&
+      millis() - actionPressedAt >= STOP_HOLD_MS) {
+    if (uiState == UiState::DASHBOARD) sendRecordClickArmed(false, "HOLD STOP");
+    actionLongHandled = true;
+  }
+  if (selectHeld && selectKey.stable) {
+    const uint32_t heldFor = millis() - selectPressedAt;
+    if (powerOffCountdownActive) restoreAfterPowerCountdown();
+    powerOffCountdownActive = false;
+    powerOffSecondsShown = 0;
+    if (!selectLongHandled) {
+      if (uiState == UiState::DASHBOARD && heldFor >= TARGET_TOGGLE_HOLD_MS) {
+        toggleDashboardTarget();
+      } else if (heldFor < TARGET_TOGGLE_HOLD_MS) {
+        selectShortReleased = true;
+      }
     }
-  } else if (!suppressButtonsUntilReleased) {
-    if (selectHeld && !selectKey.stable && !selectLongHandled &&
-        millis() - selectPressedAt >= TARGET_TOGGLE_HOLD_MS) {
-      if (uiState == UiState::DASHBOARD) toggleDashboardTarget();
-      selectLongHandled = true;
-    }
-    if (actionHeld && !actionKey.stable && !actionLongHandled &&
-        millis() - actionPressedAt >= STOP_HOLD_MS) {
-      if (uiState == UiState::DASHBOARD) sendRecordClickArmed(false, "HOLD STOP");
-      actionLongHandled = true;
-    }
-    if (selectHeld && selectKey.stable) {
-      if (!selectLongHandled) selectShortReleased = true;
-      selectHeld = false;
-    }
-    if (actionHeld && actionKey.stable) {
-      if (!actionLongHandled) actionShortReleased = true;
-      actionHeld = false;
-    }
+    selectHeld = false;
+  }
+  if (actionHeld && actionKey.stable) {
+    if (!actionLongHandled) actionShortReleased = true;
+    actionHeld = false;
   }
 
   if (powerOffCountdownActive) {
