@@ -16,19 +16,30 @@ Alphaboop runs on a [LILYGO T-Display-S3](https://www.lilygo.cc/products/t-displ
   - `02 D5 20` — camera is recording;
   - `02 D5 00` — camera stopped recording.
 - Shows a red `REC` state and a local take timer while recording.
+- Keeps the multi-camera dashboard alive when one camera disappears, marks that
+  slot `DISCONNECTED`, and reconnects it in the background when its BLE address
+  returns.
+- Lets you arm any subset of a two-to-four-camera group. Connected cameras stay
+  visible even when they are not receiving commands.
 - Provides a two-button interface:
-  - **left**: start REC with a short press; stop with a hold; trigger AF-ON, photo, or C1 in their respective modes;
-  - **right**: short press selects the next item/mode; hold for 0.5 s cycles display brightness `100% → 50% → MIN`; at 1.5 s the full-screen power countdown begins.
+  - **left**: short press selects the next item/mode; hold for 0.5 s cycles display brightness `100% → 50% → MIN`; at 1.5 s the full-screen power countdown begins;
+  - **right**: confirm or run the selected action; in REC, tap starts the armed cameras and a hold stops the armed cameras.
 - Shows a large single-camera dashboard or dedicated layouts for two, three, and four cameras.
-- Hold the **right** button for 3.5 seconds to sleep. It dims at 0.5 seconds, then uses a full-screen green `POWER OFF 2 → 1`; releasing it cancels. To wake, hold the **left** button for two seconds while the Alphaboop title assembles itself, then the dashboard appears. Reset is still reset. It has paperwork.
+- Hold the **left** button for 3.5 seconds to sleep. It dims at 0.5 seconds, then uses a full-screen green `POWER OFF 2 → 1`; releasing it cancels. To wake, hold the **left** button for the unified two-second 8-bit camera animation. Cold boot gets the same production. Reset is still reset. It has paperwork.
 
 The camera remains the authority. It has earned this privilege.
 
-## Next on the bench
+## Choosing command targets
 
-- **Active-camera selector:** keep every linked camera visible, but mark which
-  slots receive REC, AF-ON, photo, and C1 commands. “All linked” remains the
-  quick default. Sometimes one camera deserves a quiet moment.
+For two to four cameras, cycle to `TARGETS`, then press the right button:
+
+1. Left moves through C1…Cn and `DONE`.
+2. Right toggles the highlighted camera `ON`/`OFF`.
+3. Select `DONE` and press right to return to REC.
+
+An armed camera keeps that setting through a temporary disconnect. Zero
+targets is valid and sends nothing. Sometimes every camera deserves a quiet
+moment.
 
 ## Hardware
 
@@ -51,8 +62,8 @@ No extra LED or wiring is needed for the current display-tally prototype. The bo
 1. On the camera, enable **Bluetooth Remote Control**. Sony moves menu labels between bodies and firmware versions, because stability is overrated.
 2. Put the camera into Bluetooth remote pairing mode when Alphaboop asks for a connection.
 3. Power Alphaboop.
-4. Choose the number of camera slots with the right button, then confirm with the left button.
-5. Wait for the device list, select a Sony camera with the right button, and connect with the left button.
+4. Choose the number of camera slots with the left button, then confirm with the right button.
+5. Wait for the device list, select a Sony camera with the left button, and connect with the right button.
 
 The board deliberately does **not** auto-connect on boot. A remote should not decide which camera is in charge of your shoot.
 
@@ -103,6 +114,13 @@ For the full observed packet map and the important distinction between a button 
 - The confirmed recording feedback is from an ILCE-7M4. Other camera bodies and firmware versions may differ.
 - Multi-camera operation is implemented but should be treated as **experimental** until verified with the exact number and model mix you plan to use.
 - BLE currently exposes reliable recording, focus-lock, and shutter-state notifications observed during testing. It does **not** provide confirmed AF/MF mode, exposure settings, timecode, card status, or live view.
+- `FF02` is normally notification-only. Alphaboop attempts an initial and
+  periodic read only when a camera explicitly advertises read support. Until a
+  valid `02 D5` packet arrives, the UI shows an unknown REC state instead of
+  inventing standby.
+- The take timer is local, not camera timecode. A `~` prefix (or `FROM LINK` on
+  the single-camera screen) means Alphaboop joined a recording already in
+  progress and can only count from the moment it learned about it.
 - Do not write random values to Sony's other BLE services. Some appear related to app pairing, Wi-Fi provisioning, or power. Curiosity is valuable. Camera recovery menus are less so.
 
 Wi-Fi is a separate future transport, not a secret BLE button. See [Wi-Fi feasibility](sony-tally/docs/wifi-feasibility.md).
@@ -114,6 +132,7 @@ sony-tally/
   src/main.cpp             firmware
   include/TFTSetup.h       T-Display-S3 display pin configuration
   docs/ble-capabilities.md verified BLE findings and command map
+  docs/control-design-v2.md two-button and reconnect behaviour contract
   docs/wifi-feasibility.md Wi-Fi research and boundaries
   tools/                   serial diagnostics
 work/SonyBleProbe.swift    macOS BLE probe; read-only by default
