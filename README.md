@@ -26,7 +26,7 @@ Alphaboop runs on a [LILYGO T-Display-S3](https://www.lilygo.cc/products/t-displ
   - **right**: tap starts armed cameras; hold stops armed cameras;
   - **left, held longer**: at 1.2 s cycles display brightness `100% → 50% → MIN`; at 2 s starts the power-off countdown.
 - Shows a large single-camera dashboard or dedicated layouts for two, three, and four cameras.
-- Hold the **left** button for 4 seconds to sleep. Brightness changes at 1.2 seconds, then a full-screen green `POWER OFF 2 → 1` appears after 2 seconds; releasing the button cancels. To wake, hold the **left** button through the one-second star-flight animation. Cold boot gets the same production. Reset is still reset. It has paperwork.
+- Hold the **left** button for 4 seconds to sleep. Brightness changes at 1.2 seconds, then a full-screen green `POWER OFF 2 → 1` appears after 2 seconds; releasing the button cancels. To wake, hold the **left** button through the 0.7-second star-flight animation. Cold boot gets the same production. Reset is still reset. It has paperwork.
 
 The camera remains the authority. It has earned this privilege.
 

@@ -14,7 +14,7 @@ The labels follow the buttons' positions on the front of the T-Display-S3.
 | Camera discovery | Next device | Connect/select |
 | Dashboard | Tap: next target; medium hold: toggle target; long hold: DIM/power | Tap: REC start; hold: REC stop |
 | Any powered-on screen | At 1.2 s: DIM; at 2 s: power-off countdown; at 4 s: sleep | REC only on dashboard |
-| Deep sleep | Hold through the one-second animation to wake | No action |
+| Deep sleep | Hold through the 0.7-second animation to wake | No action |
 
 The left-button timeline deliberately has separate windows: a tap is shorter
 than 0.65 seconds, target toggle happens on release between 0.65 and 1.2
@@ -84,7 +84,7 @@ The UI must never imply that a locally counted timer is camera timecode.
 
 ## Unified startup animation
 
-Cold boot and deep-sleep wake use the same one-second, code-rendered 8-bit
+Cold boot and deep-sleep wake use the same 0.7-second, code-rendered 8-bit
 sequence:
 
 1. stars accelerate from the centre into short perspective streaks;
